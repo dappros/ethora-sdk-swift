@@ -25,7 +25,9 @@ struct ChatHeaderView: View {
     /// The globe button shows when translation is on and the host has not hidden the selector.
     private var showsLanguageButton: Bool {
         let translates = ConfigStore.shared.config.translates
+        // `languages: []` means there is no translation server to pick a language for.
         return translates?.enabled == true && translates?.showLanguageSelector != false
+            && translates?.languages?.isEmpty != true
     }
     /// Re-renders when a call starts or ends, so the buttons hide while busy.
     @ObservedObject private var callStore: CallStore = .shared

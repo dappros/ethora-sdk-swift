@@ -165,6 +165,38 @@ public enum LanguageTag {
         return autonyms[base] ?? id
     }
 
+    /// Canonical, deduplicated tags in their given order; invalid entries dropped.
+    public static func canonicalList(_ ids: [String]?) -> [String] {
+        var seen = Set<String>()
+        return (ids ?? []).compactMap { canonical($0) }.filter { seen.insert($0.lowercased()).inserted }
+    }
+
+    /// Chat (translation) languages: the settings list when set, else the server's
+    /// `translates.languages` when present (even empty), else the built-in list.
+    public static func chatLanguageChoices(settings: [String]?, serverLanguages: [String]?) -> [String] {
+        let fromSettings = canonicalList(settings)
+        if !fromSettings.isEmpty { return fromSettings }
+        if let serverLanguages { return canonicalList(serverLanguages) }
+        return defaultOptions.map(\.id)
+    }
+
+    /// Interface languages: the settings list when set, else the server's languages that have a
+    /// built-in caption table, else the built-in list.
+    public static func appLanguageChoices(settings: [String]?, serverLanguages: [String]?) -> [String] {
+        let fromSettings = canonicalList(settings)
+        if !fromSettings.isEmpty { return fromSettings }
+        let withCaptions = canonicalList(serverLanguages).filter {
+            UIStringTables.byLanguage[UIStrings.baseLanguage($0)] != nil
+        }
+        return withCaptions.isEmpty ? defaultOptions.map(\.id) : withCaptions
+    }
+
+    /// Ticks compare base languages: a reader on `fr` sees `fr-CA` ticked.
+    public static func sameBase(_ a: String?, _ b: String?) -> Bool {
+        guard let a, let b else { return false }
+        return UIStrings.baseLanguage(a) == UIStrings.baseLanguage(b)
+    }
+
     /// The built-in offer list (en-CA, es-US, fr-CA), as RN ships it.
     public static let defaultOptions: [(id: String, name: String)] = [
         ("en-CA", "English"),

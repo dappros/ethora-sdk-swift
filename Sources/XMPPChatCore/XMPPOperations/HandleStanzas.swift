@@ -29,6 +29,14 @@ public class HandleStanzas {
             return
         }
 
+        // Async translation result (mod_translate). Consumed whether usable or not.
+        if let update = AsyncTranslation.parseUpdate(stanza) {
+            if let update {
+                Task { @MainActor in AsyncTranslation.applyUpdate(update) }
+            }
+            return
+        }
+
         if stanza.attributes["type"] == "headline" {
             return
         }

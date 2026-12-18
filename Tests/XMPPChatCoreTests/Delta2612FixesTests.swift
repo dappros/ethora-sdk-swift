@@ -218,3 +218,117 @@ final class Delta2612FixesTests: XCTestCase {
         XCTAssertEqual(result.expiresAt, 1_700_000_060_000)
     }
 }
+
+// MARK: - Translation (T1-T4, T6)
+
+final class Delta2612TranslationTests: XCTestCase {
+
+    func testParseValueRules() {
+        XCTAssertNil(AsyncTranslation.parseValue(nil))
+        XCTAssertNil(AsyncTranslation.parseValue(""))
+        XCTAssertEqual(AsyncTranslation.parseValue("{broken")?.count, 0)
+        let map = AsyncTranslation.parseValue(#"{"translates":[{"translatedText":"Olá","language":"pt","languageName":"Portuguese"},{"translatedText":"x","language":"fr"}]}"#)
+        XCTAssertEqual(map?.keys.sorted(), ["pt"])
+        XCTAssertEqual(map?["pt"]?.translatedText, "Olá")
+    }
+
+    func testPendingMarkNeedsTheNamespace() {
+        let marked = XMPPStanza(name: "message", children: [XMPPStanza(name: "translation-pending", attributes: ["xmlns": "ethora:translate"])])
+        let plain = XMPPStanza(name: "message", children: [XMPPStanza(name: "translation-pending")])
+        XCTAssertTrue(AsyncTranslation.hasPendingMark(marked))
+        XCTAssertFalse(AsyncTranslation.hasPendingMark(plain))
+    }
+
+    func testParseTranslationUpdate() {
+        let value = #"{"translates":[{"translatedText":"Hello","language":"en","languageName":"English"}]}"#
+        let stanza = XMPPStanza(name: "message", attributes: ["type": "headline", "from": "room@conference.test"], children: [
+            XMPPStanza(name: "translation-update", attributes: [
+                "xmlns": "ethora:translate", "id": "1796456421673119", "xmppId": "msg-1", "status": "done", "value": value,
+            ]),
+        ])
+        let update = AsyncTranslation.parseUpdate(stanza)
+        XCTAssertEqual(update??.ids, ["1796456421673119", "msg-1"])
+        XCTAssertEqual(update??.translations?["en"]?.translatedText, "Hello")
+
+        var failed = stanza
+        failed.children[0].attributes["status"] = "failed"
+        XCTAssertNil(AsyncTranslation.parseUpdate(failed)??.translations)
+
+        var fromOccupant = stanza
+        fromOccupant.attributes["from"] = "room@conference.test/nick"
+        XCTAssertNotNil(AsyncTranslation.parseUpdate(fromOccupant))
+        XCTAssertNil(AsyncTranslation.parseUpdate(fromOccupant)!)
+
+        XCTAssertNil(AsyncTranslation.parseUpdate(XMPPStanza(name: "message", attributes: ["type": "headline"])))
+    }
+
+    func testPendingWindow() {
+        var message = Message(id: "1796456421673119", user: User(id: "u"), date: Date(), body: "hola", roomJid: "r")
+        message.translationPending = true
+        let resolved = ResolvedMessageTranslation(needsTranslation: true, hasTranslation: false, originalText: "hola", displayText: "hola")
+        XCTAssertEqual(AsyncTranslation.pendingUntil(message, resolved: resolved), 1_796_456_421_673 + 180_000)
+        let done = ResolvedMessageTranslation(needsTranslation: true, hasTranslation: true, originalText: "hola", displayText: "hi")
+        XCTAssertEqual(AsyncTranslation.pendingUntil(message, resolved: done), 0)
+    }
+
+    func testPendingFieldsAreNotPersisted() throws {
+        var message = Message(id: "1", user: User(id: "u"), date: Date(timeIntervalSince1970: 0), body: "b", roomJid: "r")
+        message.translationPending = true
+        message.translationPendingSince = 5
+        let data = try JSONEncoder().encode(message)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("translationPending"))
+        let decoded = try JSONDecoder().decode(Message.self, from: data)
+        XCTAssertNil(decoded.translationPending)
+    }
+
+    @MainActor
+    func testBufferHoldsEarlyTranslations() {
+        let buffer = PendingTranslationBuffer()
+        let t0 = Date()
+        buffer.store(roomJID: "r@c", ids: ["1", "x"], translations: ["en": MessageTranslation(translatedText: "hi")], now: t0)
+        XCTAssertEqual(buffer.take(roomJID: "r@c", ids: ["x", nil], now: t0)?["en"]?.translatedText, "hi")
+        XCTAssertNil(buffer.take(roomJID: "r@c", ids: ["x"], now: t0))
+        XCTAssertNil(buffer.take(roomJID: "r@c", ids: ["1"], now: t0.addingTimeInterval(301)))
+    }
+
+    func testOnDemandReplyAndErrors() {
+        let reply = XMPPStanza(name: "iq", attributes: ["type": "result"], children: [
+            XMPPStanza(name: "translation", attributes: ["xmlns": "ethora:translate",
+                "value": #"{"translates":[{"translatedText":"Bonjour","language":"fr","languageName":"French"}]}"#]),
+        ])
+        guard case .done(let map) = OnDemandTranslation.parseReply(reply) else { return XCTFail("expected done") }
+        XCTAssertEqual(map["fr"]?.translatedText, "Bonjour")
+        XCTAssertEqual(OnDemandTranslation.parseReply(XMPPStanza(name: "iq")), .failed("bad-response"))
+        XCTAssertEqual(OnDemandTranslation.outcome(forErrorCondition: "service-unavailable"), .unsupported)
+        XCTAssertEqual(OnDemandTranslation.outcome(forErrorCondition: "feature-not-implemented"), .unsupported)
+        XCTAssertEqual(OnDemandTranslation.outcome(forErrorCondition: "timeout"), .failed("timeout"))
+    }
+
+    @MainActor
+    func testOnDemandSchedulerCapsConcurrencyAndStopsWhenUnsupported() async throws {
+        let scheduler = OnDemandTranslation()
+        var started = 0
+        scheduler.requester = { _, _, _ in
+            started += 1
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return .unsupported
+        }
+        XCTAssertNil(scheduler.request(roomJID: "r@c", archiveId: "send-text-1", lang: "fr"))
+        for i in 0..<6 { scheduler.request(roomJID: "r@c", archiveId: "\(i)", lang: "fr") }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        XCTAssertEqual(started, OnDemandTranslation.maxConcurrent)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(scheduler.isUnsupported)
+        XCTAssertFalse(scheduler.canRequest(archiveId: "7"))
+    }
+
+    func testLanguageChoices() {
+        XCTAssertEqual(LanguageTag.canonicalList(["en-ca", "EN-CA", "bad tag!", "fr_ca"]), ["en-CA", "fr-CA"])
+        XCTAssertEqual(LanguageTag.chatLanguageChoices(settings: nil, serverLanguages: ["en-CA", "de"]), ["en-CA", "de"])
+        XCTAssertEqual(LanguageTag.chatLanguageChoices(settings: nil, serverLanguages: []), [])
+        XCTAssertEqual(LanguageTag.chatLanguageChoices(settings: nil, serverLanguages: nil), ["en-CA", "es-US", "fr-CA"])
+        XCTAssertEqual(LanguageTag.chatLanguageChoices(settings: ["pt"], serverLanguages: ["de"]), ["pt"])
+        XCTAssertEqual(LanguageTag.appLanguageChoices(settings: nil, serverLanguages: ["de", "fr-CA"]), ["fr-CA"])
+        XCTAssertTrue(LanguageTag.sameBase("fr-CA", "fr"))
+    }
+}

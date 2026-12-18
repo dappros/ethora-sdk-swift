@@ -391,6 +391,7 @@ enum UIStringTables {
         "toast.reportSent": "Report sent. Thank you.",
         "toast.reportFailed": "Could not send the report. Please try again.",
         "call.declined": "Declined",
+        "translation.machineNotice": "Machine translation · may contain errors",
     ]
 
     // MARK: - fr
@@ -774,6 +775,7 @@ enum UIStringTables {
         "toast.reportSent": "Signalement envoyé. Merci.",
         "toast.reportFailed": "Impossible d'envoyer le signalement. Veuillez réessayer.",
         "call.declined": "Refusé",
+        "translation.machineNotice": "Traduction automatique · peut contenir des erreurs",
     ]
 
     // MARK: - es
@@ -1157,6 +1159,7 @@ enum UIStringTables {
         "toast.reportSent": "Reporte enviado. Gracias.",
         "toast.reportFailed": "No se pudo enviar el reporte. Inténtalo de nuevo.",
         "call.declined": "Rechazada",
+        "translation.machineNotice": "Traducción automática · puede contener errores",
     ]
 
     // MARK: - pt
@@ -1540,6 +1543,7 @@ enum UIStringTables {
         "toast.reportSent": "Denúncia enviada. Obrigado.",
         "toast.reportFailed": "Não foi possível enviar a denúncia. Tente novamente.",
         "call.declined": "Recusada",
+        "translation.machineNotice": "Tradução automática · pode conter erros",
     ]
 
     // MARK: - ht
@@ -1923,6 +1927,7 @@ enum UIStringTables {
         "toast.reportSent": "Rapò a voye. Mèsi.",
         "toast.reportFailed": "Nou pa t kapab voye rapò a. Tanpri eseye ankò.",
         "call.declined": "Refize",
+        "translation.machineNotice": "Tradiksyon otomatik · ka gen erè",
     ]
 
     // MARK: - zh
@@ -2306,6 +2311,7 @@ enum UIStringTables {
         "toast.reportSent": "举报已发送，谢谢。",
         "toast.reportFailed": "无法发送举报，请重试。",
         "call.declined": "已拒接",
+        "translation.machineNotice": "机器翻译 · 可能有误",
     ]
 
     static let byLanguage: [String: [String: String]] = [

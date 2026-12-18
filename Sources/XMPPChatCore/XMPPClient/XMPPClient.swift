@@ -1496,32 +1496,37 @@ extension XMPPClient: XMPPStreamDelegate {
         }
         
         // Set up edit message handler
-        handlers.onMessageEdited = { [weak self] (roomJID: String, messageId: String, newText: String) in
-            //print("✏️ XMPPClient: Message edited in room \(roomJID) for message \(messageId)")
+        handlers.onMessageEdited = { [weak self] (roomJID: String, messageId: String, newText: String, translations: [String: MessageTranslation]?, pending: Bool) in
             guard let self = self else { return }
-            
-            // Update RoomStore (must be on MainActor)
+
+            // Update RoomStore (must be on MainActor). The edit brings its own translations (or a
+            // pending mark); the old ones belong to the old text and are dropped.
             Task { @MainActor in
                 var updates = PartialMessageUpdate()
                 updates.body = newText
                 // XEP-0308 edit: drives the "(edited)" label (web isEdited).
                 updates.wasEdited = true
+                updates.translations = .some(translations)
+                updates.translationPending = pending
                 RoomStore.shared.updateMessage(
                     roomJID: roomJID,
                     messageId: messageId,
                     updates: updates
                 )
             }
-            
+
             // Post notification so ChatRoomViewModel can update its local messages array
+            var info: [String: Any] = [
+                "roomJID": roomJID,
+                "messageId": messageId,
+                "newText": newText,
+                "translationPending": pending,
+            ]
+            if let translations { info["translations"] = translations }
             NotificationCenter.default.post(
                 name: NSNotification.Name("XMPPMessageEdited"),
                 object: self,
-                userInfo: [
-                    "roomJID": roomJID,
-                    "messageId": messageId,
-                    "newText": newText
-                ]
+                userInfo: info
             )
         }
     }

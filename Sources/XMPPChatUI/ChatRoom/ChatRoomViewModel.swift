@@ -137,6 +137,20 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             object: nil
         )
 
+        // Async / on-demand translation results and requests.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleTranslationNotification(_:)),
+            name: NSNotification.Name("XMPPTranslationUpdate"),
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleTranslationNotification(_:)),
+            name: NSNotification.Name("XMPPTranslationRequested"),
+            object: nil
+        )
+
         // Message errors: a dedup <conflict/> confirms delivery, anything else fails the send.
         NotificationCenter.default.addObserver(
             self,
@@ -654,40 +668,15 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         Task { @MainActor in
             if let index = messages.firstIndex(where: { $0.id == messageId }) {
                 print("✅ ChatRoomViewModel.handleEditNotification: Found message at index \(index), updating")
-                var updatedMessage = messages[index]
-                let editedMessage = Message(
-                    id: updatedMessage.id,
-                    user: updatedMessage.user,
-                    date: updatedMessage.date,
-                    body: newText,
-                    roomJid: updatedMessage.roomJid,
-                    key: updatedMessage.key,
-                    coinsInMessage: updatedMessage.coinsInMessage,
-                    numberOfReplies: updatedMessage.numberOfReplies,
-                    isSystemMessage: updatedMessage.isSystemMessage,
-                    isMediafile: updatedMessage.isMediafile,
-                    locationPreview: updatedMessage.locationPreview,
-                    mimetype: updatedMessage.mimetype,
-                    location: updatedMessage.location,
-                    pending: updatedMessage.pending,
-                    timestamp: updatedMessage.timestamp,
-                    showInChannel: updatedMessage.showInChannel,
-                    activeMessage: updatedMessage.activeMessage,
-                    isReply: updatedMessage.isReply,
-                    isDeleted: updatedMessage.isDeleted,
-                    mainMessage: updatedMessage.mainMessage,
-                    reply: updatedMessage.reply,
-                    reaction: updatedMessage.reaction,
-                    fileName: updatedMessage.fileName,
-                    translations: updatedMessage.translations,
-                    langSource: updatedMessage.langSource,
-                    originalName: updatedMessage.originalName,
-                    size: updatedMessage.size,
-                    xmppId: updatedMessage.xmppId,
-                    xmppFrom: updatedMessage.xmppFrom,
-                    waveForm: updatedMessage.waveForm,
-                    wasEdited: true
-                )
+                // New text, and the translations that came with it (or a pending mark).
+                let translations = userInfo["translations"] as? [String: MessageTranslation]
+                let pending = translations == nil && (userInfo["translationPending"] as? Bool) == true
+                var editedMessage = messages[index]
+                editedMessage.body = newText
+                editedMessage.wasEdited = true
+                editedMessage.translations = translations
+                editedMessage.translationPending = pending ? true : nil
+                editedMessage.translationPendingSince = pending ? Int64(Date().timeIntervalSince1970 * 1000) : nil
                 messages[index] = editedMessage
                 room.messages = messages
                 
@@ -1373,9 +1362,11 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             // re-sync. `wasEdited` is sticky once set.
             let preserveEditedBody = (existingMessage.wasEdited == true)
             let mergedBody = preserveEditedBody ? existingMessage.body : message.body
+            // A copy with another body (edited while offline) brings its own translations only.
+            let bodyChanged = !preserveEditedBody && existingMessage.body != message.body
 
             // Deep merge: keep existing values, but update with new message and set pending: false
-            let updatedMessage = Message(
+            var updatedMessage = Message(
                 id: message.id, // Use confirmed ID from server
                 user: message.user,
                 date: message.date,
@@ -1399,7 +1390,7 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
                 reply: message.reply ?? existingMessage.reply,
                 reaction: message.reaction ?? existingMessage.reaction,
                 fileName: message.fileName ?? existingMessage.fileName,
-                translations: message.translations ?? existingMessage.translations,
+                translations: bodyChanged ? message.translations : (message.translations ?? existingMessage.translations),
                 langSource: message.langSource ?? existingMessage.langSource,
                 originalName: message.originalName ?? existingMessage.originalName,
                 size: message.size ?? existingMessage.size,
@@ -1408,6 +1399,18 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
                 waveForm: message.waveForm ?? existingMessage.waveForm,
                 wasEdited: existingMessage.wasEdited
             )
+            updatedMessage.receivedBy = existingMessage.receivedBy ?? message.receivedBy
+            updatedMessage.attachments = message.attachments ?? existingMessage.attachments
+            updatedMessage.caption = message.caption ?? existingMessage.caption
+            updatedMessage.callLog = message.callLog ?? existingMessage.callLog
+            updatedMessage.e2eeKeys = message.e2eeKeys ?? existingMessage.e2eeKeys
+            updatedMessage.clientEncrypted = message.clientEncrypted ?? existingMessage.clientEncrypted
+            if updatedMessage.translations == nil {
+                updatedMessage.translationPending = message.translationPending
+                    ?? (bodyChanged ? nil : existingMessage.translationPending)
+                updatedMessage.translationPendingSince = message.translationPendingSince
+                    ?? (bodyChanged ? nil : existingMessage.translationPendingSince)
+            }
 
             // REPLACE existing message, don't add new one
             let oldBody = existingMessage.body
@@ -1662,8 +1665,12 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             return
         }
         
-        // Add the actual message
+        // Add the actual message (with any translation that overtook it)
         let messageCountBeforeAdd = messages.count
+        var message = message
+        if let held = PendingTranslationBuffer.shared.take(roomJID: room.jid, ids: [message.id, message.xmppId]) {
+            AsyncTranslation.apply(held, to: &message)
+        }
         messages.append(message)
         print("➕ ChatRoomViewModel.handleIncomingMessage: Added new message. Count: \(messageCountBeforeAdd) -> \(messages.count)")
         
@@ -2254,39 +2261,14 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             print("✅ ChatRoomViewModel: Found message at index \(index), updating optimistically")
             var updatedMessage = messages[index]
             // Create updated message with new body
-            let newMessage = Message(
-                id: updatedMessage.id,
-                user: updatedMessage.user,
-                date: updatedMessage.date,
-                body: newText,
-                roomJid: updatedMessage.roomJid,
-                key: updatedMessage.key,
-                coinsInMessage: updatedMessage.coinsInMessage,
-                numberOfReplies: updatedMessage.numberOfReplies,
-                isSystemMessage: updatedMessage.isSystemMessage,
-                isMediafile: updatedMessage.isMediafile,
-                locationPreview: updatedMessage.locationPreview,
-                mimetype: updatedMessage.mimetype,
-                location: updatedMessage.location,
-                pending: updatedMessage.pending,
-                timestamp: updatedMessage.timestamp,
-                showInChannel: updatedMessage.showInChannel,
-                activeMessage: updatedMessage.activeMessage,
-                isReply: updatedMessage.isReply,
-                isDeleted: updatedMessage.isDeleted,
-                mainMessage: updatedMessage.mainMessage,
-                reply: updatedMessage.reply,
-                reaction: updatedMessage.reaction,
-                fileName: updatedMessage.fileName,
-                translations: updatedMessage.translations,
-                langSource: updatedMessage.langSource,
-                originalName: updatedMessage.originalName,
-                size: updatedMessage.size,
-                xmppId: updatedMessage.xmppId,
-                xmppFrom: updatedMessage.xmppFrom,
-                waveForm: updatedMessage.waveForm,
-                wasEdited: true
-            )
+            // The optimistic edit carries no translations and no pending mark: the old ones
+            // belong to the old text, the echo brings the new ones.
+            var newMessage = updatedMessage
+            newMessage.body = newText
+            newMessage.wasEdited = true
+            newMessage.translations = nil
+            newMessage.translationPending = nil
+            newMessage.translationPendingSince = nil
             messages[index] = newMessage
             room.messages = messages
 
@@ -2300,6 +2282,8 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             // Update RoomStore
             var updates = PartialMessageUpdate()
             updates.body = newText
+            updates.wasEdited = true
+            updates.translations = .some(nil)
             RoomStore.shared.updateMessage(
                 roomJID: room.jid,
                 messageId: messageId,
@@ -2353,6 +2337,36 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         if messages.count != before {
             room.messages = messages
             MessageCache.shared.saveMessages(messages, forRoomJID: room.jid)
+        }
+    }
+
+    // MARK: - Translation updates
+
+    @objc private func handleTranslationNotification(_ notification: Notification) {
+        let info = notification.userInfo ?? [:]
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let bare = self.room.jid.components(separatedBy: "/").first ?? self.room.jid
+            var changed = false
+            if let update = info["update"] as? AsyncTranslation.Update {
+                guard update.roomJID.caseInsensitiveCompare(bare) == .orderedSame else { return }
+                for index in self.messages.indices {
+                    let m = self.messages[index]
+                    guard update.ids.contains(m.id) || (m.xmppId.map(update.ids.contains) ?? false) else { continue }
+                    AsyncTranslation.apply(update.translations, to: &self.messages[index])
+                    changed = true
+                }
+            } else if let roomJID = info["roomJID"] as? String, let id = info["id"] as? String,
+                      roomJID.caseInsensitiveCompare(bare) == .orderedSame,
+                      let index = self.messages.firstIndex(where: { $0.id == id }) {
+                self.messages[index].translationPending = true
+                self.messages[index].translationPendingSince = info["since"] as? Int64
+                changed = true
+            }
+            if changed {
+                self.room.messages = self.messages
+                MessageCache.shared.saveMessages(self.messages, forRoomJID: self.room.jid)
+            }
         }
     }
 

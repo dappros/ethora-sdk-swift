@@ -23,7 +23,12 @@ struct TranslatableMessageText: View {
     @ObservedObject private var preferences = LanguagePreferences.shared
     @State private var phase: TranslationPhase = .idle
     @State private var translatedText: String?
-    @State private var showOriginal = false
+    /// True when `translatedText` came from the host translator or a fetch (reused on re-click).
+    @State private var cachedFromRequest = false
+    /// Bumped when the pending window ends, so "Translating..." goes away on time.
+    @State private var renderTick = 0
+    @State private var dwellTask: Task<Void, Never>?
+    @State private var ticket: OnDemandTranslation.Ticket?
 
     private var translates: TranslationsConfig? { ConfigStore.shared.config.translates }
 
@@ -36,13 +41,38 @@ struct TranslatableMessageText: View {
             translations: message.translations,
             readerLocale: readerLocale
         )
+        let pendingUntil = AsyncTranslation.pendingUntil(message, resolved: resolved)
+        // Read so the bump at the end of the pending window re-renders this view.
+        let _ = renderTick
+        let isPending = pendingUntil > Int64(Date().timeIntervalSince1970 * 1000)
 
-        if !enabled {
-            originalText
-        } else if MessageTranslationResolver.resolveMode(translates, readerMode: preferences.readerMode) == .manual {
-            manualBody(resolved: resolved)
-        } else {
-            autoBody(resolved: resolved)
+        Group {
+            if !enabled {
+                originalText
+            } else if MessageTranslationResolver.resolveMode(translates, readerMode: preferences.readerMode) == .manual {
+                manualBody(resolved: resolved, isPending: isPending)
+            } else {
+                autoBody(resolved: resolved, isPending: isPending)
+            }
+        }
+        .onAppear { startDwell(resolved: resolved) }
+        .onDisappear { stopDwell() }
+        .task(id: pendingUntil) {
+            // Re-render once the pending window closes (web useRerenderAt).
+            let wait = Double(pendingUntil) / 1000 - Date().timeIntervalSince1970
+            guard pendingUntil > 0, wait > 0 else { return }
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            renderTick += 1
+        }
+        .onChange(of: resolved.hasTranslation) { has in
+            // A requested translation landed while the link was waiting for it.
+            if has, phase == .awaiting || phase == .loading, translatedText == nil {
+                translatedText = resolved.displayText
+                phase = .done
+            }
+        }
+        .onChange(of: isPending) { pending in
+            if !pending, phase == .awaiting, !resolved.hasTranslation { phase = .idle }
         }
     }
 
@@ -50,10 +80,26 @@ struct TranslatableMessageText: View {
         UniversalMarkdownTextView(text: message.body, foregroundColor: foregroundColor)
     }
 
+    private var showsMachineNotice: Bool { translates?.showMachineTranslationNotice != false }
+
+    private var machineNotice: some View {
+        Text(UIStrings.t("translation.machineNotice"))
+            .font(.system(size: 12).italic())
+            .foregroundColor(foregroundColor.opacity(0.6))
+            .padding(.top, 4)
+    }
+
+    private var translatingLine: some View {
+        Text(UIStrings.t("translation.translating"))
+            .font(.system(size: 12).italic())
+            .foregroundColor(foregroundColor.opacity(0.6))
+            .padding(.top, 4)
+    }
+
     // MARK: Auto
 
     @ViewBuilder
-    private func autoBody(resolved: ResolvedMessageTranslation) -> some View {
+    private func autoBody(resolved: ResolvedMessageTranslation, isPending: Bool) -> some View {
         if resolved.hasTranslation, !isUser {
             VStack(alignment: .leading, spacing: 6) {
                 Text(resolved.originalText)
@@ -65,39 +111,79 @@ struct TranslatableMessageText: View {
                             .fill(accentColor)
                             .frame(width: 2)
                     }
-                UniversalMarkdownTextView(text: resolved.displayText, foregroundColor: foregroundColor)
+                VStack(alignment: .leading, spacing: 0) {
+                    UniversalMarkdownTextView(text: resolved.displayText, foregroundColor: foregroundColor)
+                    if showsMachineNotice { machineNotice }
+                }
+            }
+        } else if isPending, !isUser {
+            VStack(alignment: .leading, spacing: 0) {
+                originalText
+                translatingLine
             }
         } else {
             originalText
         }
     }
 
+    // MARK: Auto on-demand (web useOnDemandTranslation)
+
+    /// After 700 ms on screen, ask the server for this message's translation.
+    private func startDwell(resolved: ResolvedMessageTranslation) {
+        guard translates?.enabled == true, !isUser, resolved.needsTranslation, !resolved.hasTranslation,
+              MessageTranslationResolver.resolveMode(translates, readerMode: preferences.readerMode) == .auto,
+              OnDemandTranslation.shared.canRequest(archiveId: message.id) else { return }
+        dwellTask?.cancel()
+        let roomJID = message.roomJid
+        let archiveId = message.id
+        let lang = preferences.readerLocale
+        dwellTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(OnDemandTranslation.dwellSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            // The server already marked it: the async translation is on its way.
+            if message.translationPending == true { return }
+            ticket = OnDemandTranslation.shared.request(roomJID: roomJID, archiveId: archiveId, lang: lang)
+        }
+    }
+
+    private func stopDwell() {
+        dwellTask?.cancel()
+        dwellTask = nil
+        if let ticket {
+            OnDemandTranslation.shared.cancel(ticket)
+            self.ticket = nil
+        }
+    }
+
     // MARK: Manual
 
     @ViewBuilder
-    private func manualBody(resolved: ResolvedMessageTranslation) -> some View {
-        if showsTranslateLink(resolved: resolved) {
+    private func manualBody(resolved: ResolvedMessageTranslation, isPending: Bool) -> some View {
+        if showsTranslateLink(resolved: resolved, isPending: isPending) {
             VStack(alignment: .leading, spacing: 4) {
                 switch phase {
                 case .idle:
                     originalText
-                    linkButton(UIStrings.t("action.translate")) { Task { await runTranslate(resolved: resolved) } }
-                case .loading:
+                    linkButton(UIStrings.t("action.translate")) {
+                        Task { await runTranslate(resolved: resolved, isPending: isPending) }
+                    }
+                case .loading, .awaiting:
                     originalText
                     Text(UIStrings.t("translation.translating"))
                         .font(.caption.weight(.semibold))
                         .foregroundColor(accentColor)
                 case .error:
                     originalText
-                    linkButton(UIStrings.t("translation.failed")) { Task { await runTranslate(resolved: resolved) } }
-                case .done:
-                    UniversalMarkdownTextView(
-                        text: showOriginal ? message.body : (translatedText ?? message.body),
-                        foregroundColor: foregroundColor
-                    )
-                    linkButton(showOriginal ? UIStrings.t("action.translate") : UIStrings.t("action.showOriginal")) {
-                        showOriginal.toggle()
+                    linkButton(UIStrings.t("translation.failed")) {
+                        Task { await runTranslate(resolved: resolved, isPending: isPending) }
                     }
+                case .done:
+                    VStack(alignment: .leading, spacing: 0) {
+                        UniversalMarkdownTextView(text: translatedText ?? message.body, foregroundColor: foregroundColor)
+                        if showsMachineNotice { machineNotice }
+                    }
+                    // "Show original" closes the translation (web fd7e234c).
+                    linkButton(UIStrings.t("action.showOriginal")) { phase = .idle }
                 }
             }
         } else {
@@ -105,14 +191,19 @@ struct TranslatableMessageText: View {
         }
     }
 
-    /// Shows the link only when a click can reveal something: a translation is
-    /// attached, the host has a translator, or a translate endpoint is set.
-    private func showsTranslateLink(resolved: ResolvedMessageTranslation) -> Bool {
+    /// Shows the link only when a click can reveal something: a translation is attached or on
+    /// its way, the host has a translator, the server can be asked, or an endpoint is set.
+    private func showsTranslateLink(resolved: ResolvedMessageTranslation, isPending: Bool) -> Bool {
         if let predicate = translates?.showTranslateForMessage {
             return predicate(message)
         }
         guard resolved.needsTranslation else { return false }
-        return resolved.hasTranslation || translates?.onTranslate != nil || translates?.endpoint != nil
+        return resolved.hasTranslation || isPending || canAskServer
+            || translates?.onTranslate != nil || translates?.endpoint != nil
+    }
+
+    private var canAskServer: Bool {
+        !message.roomJid.isEmpty && OnDemandTranslation.shared.canRequest(archiveId: message.id)
     }
 
     private func linkButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -124,35 +215,69 @@ struct TranslatableMessageText: View {
         .buttonStyle(.plain)
     }
 
-    /// The manual "Translate" action. Host translator first, then the translation
-    /// already attached, then the opt-in endpoint.
+    /// The manual "Translate" action. Host translator, then the attached translation, then a
+    /// pending one (wait for it), then the server on demand, then the opt-in endpoint.
     @MainActor
-    private func runTranslate(resolved: ResolvedMessageTranslation) async {
+    private func runTranslate(resolved: ResolvedMessageTranslation, isPending: Bool) async {
         let text = message.body
         guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        phase = .loading
+        // A result from the host or a fetch is reused without asking again.
+        if let cached = translatedText, cachedFromRequest {
+            translatedText = cached
+            phase = .done
+            return
+        }
         let target = preferences.readerLocale
-        var result: String?
-
         if let handler = translates?.onTranslate {
-            result = try? await handler(text, message.langSource, target, message)
-        } else {
-            if resolved.hasTranslation {
-                result = resolved.displayText
-            } else if let endpoint = translates?.endpoint {
-                let fetched = await TranslateServiceClient.shared.fetchTranslation(
-                    text: text,
-                    source: message.langSource,
-                    readerLocale: target,
-                    endpoint: endpoint
-                )
-                result = fetched?.translatedText
+            phase = .loading
+            let result = try? await handler(text, message.langSource, target, message)
+            finish(result, fromRequest: true)
+            return
+        }
+        if resolved.hasTranslation {
+            finish(resolved.displayText, fromRequest: false)
+            return
+        }
+        if isPending {
+            phase = .awaiting
+            return
+        }
+        if canAskServer {
+            phase = .loading
+            let outcome: OnDemandOutcome = await withCheckedContinuation { continuation in
+                let ticket = OnDemandTranslation.shared.request(
+                    roomJID: message.roomJid, archiveId: message.id, lang: target, force: true
+                ) { continuation.resume(returning: $0) }
+                if ticket == nil { continuation.resume(returning: .failed("unavailable")) }
+            }
+            if case .done(let map) = outcome,
+               let hit = map[target] ?? map[UIStrings.baseLanguage(target)] {
+                finish(hit.translatedText, fromRequest: false)
+                return
+            }
+            if translates?.endpoint == nil {
+                phase = .error
+                return
             }
         }
+        if let endpoint = translates?.endpoint {
+            phase = .loading
+            let fetched = await TranslateServiceClient.shared.fetchTranslation(
+                text: text,
+                source: message.langSource,
+                readerLocale: target,
+                endpoint: endpoint
+            )
+            finish(fetched?.translatedText, fromRequest: true)
+            return
+        }
+        phase = .error
+    }
 
-        if let result = result, !result.trimmingCharacters(in: .whitespaces).isEmpty {
+    private func finish(_ result: String?, fromRequest: Bool) {
+        if let result, !result.trimmingCharacters(in: .whitespaces).isEmpty {
             translatedText = result
-            showOriginal = false
+            cachedFromRequest = fromRequest
             phase = .done
         } else {
             phase = .error
@@ -168,7 +293,7 @@ struct TranslatableMessageText: View {
 }
 
 private enum TranslationPhase {
-    case idle, loading, done, error
+    case idle, loading, awaiting, done, error
 }
 
 // MARK: - Language sheet (globe)
@@ -208,9 +333,9 @@ struct TranslationLanguageSheet: View {
                     }
                 }
 
-                if translates?.showLanguageList != false {
+                if translates?.showLanguageList != false, !LanguageOptions.chatChoices().isEmpty {
                     Section(UIStrings.t("language.select")) {
-                        ForEach(LanguageOptions.choices(ConfigStore.shared.config.settings?.languages?.chatLanguages)) { choice in
+                        ForEach(LanguageOptions.chatChoices()) { choice in
                             Button {
                                 Task { _ = await LanguagePreferences.shared.chooseChatLanguage(choice.id) }
                             } label: {
@@ -241,7 +366,6 @@ struct TranslationLanguageSheet: View {
     }
 
     private func sameLanguage(_ id: String, _ current: String?) -> Bool {
-        guard let current = current else { return false }
-        return id.caseInsensitiveCompare(current) == .orderedSame
+        LanguageTag.sameBase(id, current)
     }
 }

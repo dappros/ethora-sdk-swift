@@ -11,7 +11,7 @@ public struct Message: Codable, Identifiable, Equatable {
     public let id: String
     public let user: User
     public let date: Date
-    public let body: String
+    public var body: String
     public let roomJid: String
     public var key: String?
     public var coinsInMessage: String?
@@ -70,6 +70,12 @@ public struct Message: Codable, Identifiable, Equatable {
     public var e2eeKeys: [String]?
     /// True when the attachments of this message are sealed (client-side encrypted).
     public var clientEncrypted: Bool?
+    /// The server is translating this message (`<translation-pending xmlns="ethora:translate"/>`
+    /// or an on-demand request). Session only: never written to the cache, so a restart never
+    /// shows a stale "Translating...".
+    @SessionOnly public var translationPending: Bool? = nil
+    /// When the pending mark was set (epoch ms), for the 3 min pending window.
+    @SessionOnly public var translationPendingSince: Int64? = nil
     
     public init(
         id: String,
@@ -194,3 +200,32 @@ public struct LastMessage: Codable, Equatable {
     }
 }
 
+
+
+// MARK: - Session-only fields
+
+/// A stored property that is neither encoded nor decoded: it lives for the session only.
+@propertyWrapper
+public struct SessionOnly<Value: Equatable>: Equatable, Codable {
+    public var wrappedValue: Value?
+
+    public init(wrappedValue: Value?) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public init(from decoder: Decoder) throws {
+        wrappedValue = nil
+    }
+
+    public func encode(to encoder: Encoder) throws {}
+}
+
+extension KeyedDecodingContainer {
+    public func decode<T>(_ type: SessionOnly<T>.Type, forKey key: Key) throws -> SessionOnly<T> {
+        SessionOnly(wrappedValue: nil)
+    }
+}
+
+extension KeyedEncodingContainer {
+    public mutating func encode<T>(_ value: SessionOnly<T>, forKey key: Key) throws {}
+}

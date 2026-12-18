@@ -28,7 +28,8 @@ public class StanzaHandlers {
     var onHistoryMessageReceived: ((Message, String) -> Void)? // (message, roomJID)
     var onReactionReceived: ((ReactionUpdate) -> Void)?
     var onMessageDeleted: ((String, String) -> Void)? // (roomJID, messageId)
-    var onMessageEdited: ((String, String, String) -> Void)? // (roomJID, messageId, newText)
+    /// (roomJID, messageId, newText, translations of the new text, translation pending)
+    var onMessageEdited: ((String, String, String, [String: MessageTranslation]?, Bool) -> Void)?
     var onComposingChanged: ((String, String, String, Bool) -> Void)? // (roomJID, nickname, fullName, isComposing)
     var onReceiptReceived: ((String, String, String, Int64) -> Void)? // (roomJID, messageId, fromXmppUsername, timestamp)
     var onDisplayedMarkerReceived: ((String, String, String) -> Void)? // (roomJID, xmppUsername, messageId)
@@ -138,7 +139,8 @@ public class StanzaHandlers {
             let editMessageId = replace.attributes["id"] ?? ""
             let newText = replace.attributes["text"] ?? ""
             if !editMessageId.isEmpty {
-                onMessageEdited?(editRoomJID, editMessageId, newText)
+                let translations = AsyncTranslation.parseValue(inner.getChild("translations")?.attributes["value"])
+                onMessageEdited?(editRoomJID, editMessageId, newText, translations, false)
                 return
             }
         }
@@ -291,7 +293,9 @@ public class StanzaHandlers {
         // CRITICAL: Get text from replace.attributes["text"], NOT from body.text
         // This matches TypeScript: replace.attrs.text
         let newText = replace.attributes["text"] ?? ""
-        onMessageEdited?(roomJID, messageId, newText)
+        let translations = AsyncTranslation.parseValue(stanza.getChild("translations")?.attributes["value"])
+        let pending = translations == nil && AsyncTranslation.hasPendingMark(stanza)
+        onMessageEdited?(roomJID, messageId, newText, translations, pending)
     }
     
     /// Handle composing (typing) indicator (handleComposing from TypeScript).

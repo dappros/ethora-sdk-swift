@@ -15,6 +15,8 @@ public struct MessageData {
     public let langSource: String?
     public let xmppId: String?
     public let xmppFrom: String?
+    /// Live message marked `<translation-pending xmlns="ethora:translate"/>` with no translations.
+    public var translationPending = false
 
     public init(id: String,
                 body: String?,
@@ -104,24 +106,8 @@ public final class MessageParser {
         let deleted = (fullData.getChild("deleted") != nil)
         
         // translations: `<translations value='{"translates":[...]}'/>` as web sends it.
-        // Entries are keyed by their `language`, and an entry missing
-        // `translatedText`, `language` or `languageName` is dropped (see web getDataFromXml).
-        var translations: [String: String]? = nil
-        if let tNode = fullData.getChild("translations"),
-           let raw = tNode.attributes["value"],
-           let jsonData = raw.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-           let arr = json["translates"] as? [[String: Any]] {
-
-            var map: [String: String] = [:]
-            for item in arr {
-                guard let text = item["translatedText"] as? String,
-                      let language = item["language"] as? String,
-                      item["languageName"] is String else { continue }
-                map[language] = text
-            }
-            translations = map.isEmpty ? nil : map
-        }
+        let translations = AsyncTranslation.parseValue(fullData.getChild("translations")?.attributes["value"])?
+            .mapValues(\.translatedText)
 
         let langSource = fullData.getChild("translate")?.attributes["source"]
 
@@ -141,7 +127,7 @@ public final class MessageParser {
         // Try both "photo" and "photoURL" attributes
         let photoURL = dataAttrs["photoURL"] ?? dataAttrs["photo"] ?? ""
         
-        return MessageData(
+        var parsed = MessageData(
             id: finalId,
             body: body,
             roomJid: roomJid,
@@ -155,6 +141,9 @@ public final class MessageParser {
             xmppId: xmppId,
             xmppFrom: xmppFrom
         )
+        // Archive (MAM) copies never carry the mark; a live one only counts without translations.
+        parsed.translationPending = translations == nil && AsyncTranslation.hasPendingMark(fullData)
+        return parsed
     }
 
     public static func createMessageFromData(_ d: MessageData) -> Message {
@@ -252,6 +241,7 @@ public final class MessageParser {
             caption: caption
         )
         parsed.callLog = callLog
+        if d.translationPending { parsed.translationPending = true }
         parsed.e2eeKeys = decodeE2eeKeys(d.dataAttrs["e2eeKeys"])
         parsed.clientEncrypted = d.dataAttrs["clientEncrypted"] == "true"
         return parsed
