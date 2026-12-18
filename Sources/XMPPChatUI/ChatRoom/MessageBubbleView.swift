@@ -45,6 +45,10 @@ struct MessageBubbleView: View {
     var quickReactions: [String] = EmojiShortcodes.defaultQuickReactions
     var repliesEnabled: Bool = true
     var accentColor: Color = .blue
+    /// Room of the message, for the scheduled-call card (who may edit, can it place calls).
+    var scheduledCallRoom: Room? = nil
+    /// False for an older announcement of a scheduled call that a newer one replaced.
+    var showsScheduledCallCard: Bool = true
     /// Tap on the sender avatar (opens the profile).
     var onAvatarTap: ((User) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
@@ -58,6 +62,13 @@ struct MessageBubbleView: View {
     @ObservedObject private var trustSafety = TrustSafetyStore.shared
     
     var body: some View {
+        // A scheduled-call announcement wins over the system-message pill.
+        if let meta = message.scheduledCall {
+            return AnyView(Group {
+                if showsScheduledCallCard { ScheduledCallCard(meta: meta, room: scheduledCallRoom) }
+            })
+        }
+
         // System messages (`isSystemMessage="true"`) render as a centered pill, not a bubble.
         if message.isSystemMessage == "true" {
             return AnyView(SystemMessagePill(text: message.body))

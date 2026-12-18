@@ -131,6 +131,10 @@ JWT eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJkYXRhIjp7ImlzVXNlckRhdGFFbmNyeXB0ZWQ
     // can surface a clear failure instead of silently falling back to
     // an unrelated server.
 
+    /// The configured REST base as text, readable off the main actor (set by ConfigStore). Used to
+    /// vet `.ics` links on scheduled-call messages while parsing.
+    public internal(set) static var cachedBaseURLString: String?
+
     /// Returns the host's REST base URL.
     /// - Throws: `ConfigError.missingBaseURL` if `ChatConfig.baseUrl`
     ///   is `nil` or empty, `ConfigError.invalidBaseURL` if the value

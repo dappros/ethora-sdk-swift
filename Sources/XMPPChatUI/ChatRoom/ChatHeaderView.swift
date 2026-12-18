@@ -21,6 +21,7 @@ struct ChatHeaderView: View {
     let onInfo: (() -> Void)?
     var onSearch: (() -> Void)? = nil
     @State private var showLanguageSheet = false
+    @State private var showScheduleForm = false
 
     /// The globe button shows when translation is on and the host has not hidden the selector.
     private var showsLanguageButton: Bool {
@@ -224,6 +225,16 @@ struct ChatHeaderView: View {
                 .accessibilityLabel(UIStrings.t("language.select"))
             }
 
+            if ScheduledCallRules.isEnabled(ConfigStore.shared.config), ScheduledCallUI.canPlaceCalls(in: room), !peerSuspended {
+                Button {
+                    showScheduleForm = true
+                } label: {
+                    Image(systemName: "calendar.badge.plus")
+                        .font(.title3)
+                        .foregroundColor(primaryColor)
+                }
+                .accessibilityLabel(UIStrings.t("scheduledCall.action.schedule"))
+            }
             if CallService.shared.canStartCall(room: room, config: videoCalls), !peerSuspended {
                 if videoCalls?.enableAudioCalls == true {
                     Button {
@@ -256,6 +267,9 @@ struct ChatHeaderView: View {
         .padding()
         .sheet(isPresented: $showLanguageSheet) {
             TranslationLanguageSheet()
+        }
+        .sheet(isPresented: $showScheduleForm) {
+            ScheduleCallForm(roomJid: room.jid) { showScheduleForm = false }
         }
         #if os(iOS)
         .background(Color(uiColor: .systemBackground))

@@ -131,6 +131,8 @@ public final class PushNotificationManager {
     /// the payload names no room. Call it from the host's notification-tap handler.
     @discardableResult
     public func handlePushPayload(_ userInfo: [AnyHashable: Any]) -> String? {
+        // A scheduled-call reminder opens the call's pre-join, not just the room.
+        if ScheduledCallCoordinator.shared.handleScheduledCallPush(userInfo) { return nil }
         guard let raw = RemoteNotificationPayload.roomJid(from: userInfo) else { return nil }
         let bare = raw.components(separatedBy: "/").first ?? raw
         PendingNotificationJidStore.store(jid: bare)

@@ -235,7 +235,8 @@ public struct ChatRoomView: View {
                             let filteredMessages = viewModel.displayedMessages.filter { msg in
                                 // Match TypeScript: if (!message?.body) return;
                                 // Deleted messages stay as a tombstone placeholder (web DeletedMessage).
-                                guard !msg.body.isEmpty || msg.isDeleted == true else {
+                                // A moderated message keeps its row even without a body.
+                                guard !msg.body.isEmpty || msg.isDeleted == true || msg.moderation != nil else {
                                     return false
                                 }
                                 
@@ -283,6 +284,8 @@ public struct ChatRoomView: View {
                                 return true
                             }
                             
+                            // One scheduled-call card per slug: only its newest announcement shows.
+                            let scheduledCardIds = ScheduledCallRules.latestCardIds(filteredMessages)
                             ForEach(Array(filteredMessages.enumerated()), id: \.element.id) { index, message in
                                 let previousMessage = index > 0 ? filteredMessages[index - 1] : nil
                                 let nextMessage = index < filteredMessages.count - 1 ? filteredMessages[index + 1] : nil
@@ -373,6 +376,8 @@ public struct ChatRoomView: View {
                                     quickReactions: ReactionSettings.quickShortcodes(chatConfigSnapshot),
                                     repliesEnabled: ReactionSettings.repliesEnabled(chatConfigSnapshot),
                                     accentColor: Color(hex: chatConfigSnapshot.colors?.primary ?? "#0052CD"),
+                                    scheduledCallRoom: viewModel.room,
+                                    showsScheduledCallCard: scheduledCardIds.contains(message.id),
                                     onAvatarTap: chatConfigSnapshot.disableProfilesInteractions == true ? nil : { sender in
                                         profileUser = User.freshProfile(sender: sender, usersSet: RoomStore.shared.usersSet)
                                     }

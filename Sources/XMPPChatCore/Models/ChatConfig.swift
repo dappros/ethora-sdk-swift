@@ -172,6 +172,8 @@ public struct ChatConfig {
     // Event Handlers
     public var eventHandlers: ChatEventHandlers?
 
+    /// Scheduled calls (booking). On by default whenever video calls are.
+    public var scheduledCalls: ScheduledCallsConfig?
     /// Server-driven appearance (`GET /v2/chat-component/config`).
     public var remoteAppearance: RemoteAppearanceConfig?
     /// Upload route: `auto` (secure, then legacy on a missing route), `secure` or `legacy`.

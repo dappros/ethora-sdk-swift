@@ -146,6 +146,7 @@ public struct RoomListView: View {
             }
         }
         .onAppear { trustSafety.hydrateBlockedUsersIfNeeded() }
+        .modifier(ScheduledCallHost())
     }
 
     /// Side-by-side uses the columns style: the list stays on the left and the

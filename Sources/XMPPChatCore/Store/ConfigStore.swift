@@ -43,6 +43,7 @@ public class ConfigStore: ObservableObject {
     /// Re-applies the server appearance over the host config (it wins for the keys it holds),
     /// and follows `remoteAppearance` changes. Connection, rooms and messages are untouched.
     private func configDidChange() {
+        AppConfig.cachedBaseURLString = config.baseUrl
         reapplyRemoteRecord()
         RemoteAppearance.shared.start(config.remoteAppearance, configBaseUrl: config.baseUrl)
         saveConfig()
@@ -284,6 +285,9 @@ public class ConfigStore: ObservableObject {
         }
         if let uploads = partialConfig.uploads {
             config.uploads = uploads
+        }
+        if let scheduledCalls = partialConfig.scheduledCalls {
+            config.scheduledCalls = scheduledCalls
         }
         
         configDidChange()

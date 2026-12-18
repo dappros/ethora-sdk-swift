@@ -73,6 +73,8 @@ public struct Message: Codable, Identifiable, Equatable {
     /// The media was flagged sensitive by the server (`<data isSensitive="true">`). Covered until revealed.
     public var isSensitive: Bool?
     public var sensitiveCategory: String?
+    /// A scheduled-call announcement (`<data type="scheduledCall">`): drawn as the invite card.
+    public var scheduledCall: ScheduledCallMeta?
     /// Moderation state of this message (`<moderation xmlns="urn:ethora:moderation">`).
     public var moderation: MessageModeration?
     /// The sender is a suspended account: neutral name and avatar, no profile.

@@ -249,6 +249,7 @@ public final class MessageParser {
         parsed.callLog = callLog
         if d.translationPending { parsed.translationPending = true }
         parsed.moderation = d.moderation
+        parsed.scheduledCall = ScheduledCallRules.parseMeta(d.dataAttrs, apiBaseUrl: AppConfig.cachedBaseURLString)
         if d.dataAttrs["isSensitive"] == "true" {
             parsed.isSensitive = true
             let category = (d.dataAttrs["sensitiveCategory"] ?? "").trimmingCharacters(in: .whitespaces)
