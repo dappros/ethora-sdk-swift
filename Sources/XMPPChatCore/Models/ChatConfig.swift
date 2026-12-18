@@ -158,6 +158,15 @@ public struct ChatConfig {
     
     // Event Handlers
     public var eventHandlers: ChatEventHandlers?
+
+    // Trust & Safety
+    public var features: ChatFeaturesConfig?
+    /// Always hides blocking, even with `features.userBlock`.
+    public var disableUserBlock: Bool?
+    /// Turns off suspended badges, the 1:1 notice and the suspended-status lookups.
+    public var disableSuspendedPeers: Bool?
+    /// Called once when the API reports the signed-in account as suspended or archived.
+    public var onAccountBlocked: ((AccountBlockedInfo) -> Void)?
     
     // Custom Components
     public var customComponents: CustomComponentsProtocol?

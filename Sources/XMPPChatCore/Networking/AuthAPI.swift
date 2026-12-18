@@ -622,6 +622,38 @@ public struct UploadResult: Codable {
     public let updatedAt: String?
     public let isPrivate: Bool?
     public let __v: Int?
+    /// Server content check: the file may contain explicit content (bool or "true").
+    public let sensitive: LenientBool?
+    public let sensitiveCategory: String?
+}
+
+/// A boolean the server may send as `true` or `"true"`.
+public struct LenientBool: Codable, Equatable {
+    public let value: Bool
+    public init(_ value: Bool) { self.value = value }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let b = try? c.decode(Bool.self) { value = b } else { value = (try? c.decode(String.self)) == "true" }
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(value)
+    }
+}
+
+extension AuthAPI {
+    /// `422 UPLOAD_BLOCKED_SENSITIVE`: the file was refused for explicit content. Never retried.
+    public static func isUploadBlockedSensitive(_ error: Error) -> Bool {
+        guard case AuthAPIError.httpError(422, let body) = error else { return false }
+        return TrustSafetyAPI.errorCode(fromBody: body) == "UPLOAD_BLOCKED_SENSITIVE"
+    }
+
+    /// A message is sensitive when any file is; the first flagged file names the category.
+    public static func sensitivity(of results: [UploadResult]) -> (isSensitive: Bool, category: String?) {
+        guard let first = results.first(where: { $0.sensitive?.value == true }) else { return (false, nil) }
+        let category = (first.sensitiveCategory ?? "").trimmingCharacters(in: .whitespaces)
+        return (true, category.isEmpty ? nil : category)
+    }
 }
 
 public enum AuthAPIError: Error, LocalizedError {

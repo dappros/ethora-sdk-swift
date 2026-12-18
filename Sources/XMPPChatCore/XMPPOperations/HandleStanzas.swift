@@ -69,6 +69,11 @@ public class HandleStanzas {
 
         switch dispatchStanza.name {
         case "message":
+            // Moderation notices change stored messages; they are never messages themselves.
+            if let notice = Moderation.notice(in: dispatchStanza) {
+                Task { @MainActor in Moderation.applyNotice(notice) }
+                return
+            }
             // Call signalling (call-token, call-invite, call-state) never reaches
             // the chat handlers. Call-log rows pass through.
             if CallStanzaRouter.handle(
@@ -99,7 +104,7 @@ public class HandleStanzas {
         case "presence":
             stanzaHandlers.onRoomKicked(dispatchStanza, ownUsername: client?.username ?? "")
             stanzaHandlers.onRoomJoinRefused(dispatchStanza)
-            stanzaHandlers.onPresenceInRoom(dispatchStanza)
+            stanzaHandlers.onPresenceInRoom(dispatchStanza, ownUsername: client?.username ?? "")
             stanzaHandlers.onOccupantPresence(dispatchStanza, ownNick: client?.username ?? "")
 
         case "iq":

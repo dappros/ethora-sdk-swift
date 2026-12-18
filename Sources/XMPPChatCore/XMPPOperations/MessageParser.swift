@@ -17,6 +17,8 @@ public struct MessageData {
     public let xmppFrom: String?
     /// Live message marked `<translation-pending xmlns="ethora:translate"/>` with no translations.
     public var translationPending = false
+    /// The message's own moderation marker, when moderated.
+    public var moderation: MessageModeration?
 
     public init(id: String,
                 body: String?,
@@ -53,7 +55,7 @@ public final class MessageParser {
         
         // Try to extract inner message from MAM structure: result (xmlns='urn:xmpp:mam:2') -> forwarded -> message
         var fullData: XMPPStanza = stanza
-        
+
         // Check if this is a MAM result message
         if let result = stanza.getChild("result", xmlns: "urn:xmpp:mam:2") {
             if let forwarded = result.getChild("forwarded", xmlns: "urn:xmpp:forward:0") {
@@ -72,6 +74,9 @@ public final class MessageParser {
                 }
             }
         }
+
+        // An archived moderation notice holds no message of its own.
+        if Moderation.notice(in: fullData) != nil { return nil }
 
         let xmppId = fullData.attributes["id"]
         let xmppFrom = fullData.attributes["from"] ?? ""
@@ -143,6 +148,7 @@ public final class MessageParser {
         )
         // Archive (MAM) copies never carry the mark; a live one only counts without translations.
         parsed.translationPending = translations == nil && AsyncTranslation.hasPendingMark(fullData)
+        parsed.moderation = Moderation.marker(in: fullData)
         return parsed
     }
 
@@ -242,6 +248,19 @@ public final class MessageParser {
         )
         parsed.callLog = callLog
         if d.translationPending { parsed.translationPending = true }
+        parsed.moderation = d.moderation
+        if d.dataAttrs["isSensitive"] == "true" {
+            parsed.isSensitive = true
+            let category = (d.dataAttrs["sensitiveCategory"] ?? "").trimmingCharacters(in: .whitespaces)
+            parsed.sensitiveCategory = category.isEmpty ? nil : category
+        }
+        if Moderation.isMaskedSenderName(
+            firstName: d.dataAttrs["senderFirstName"],
+            lastName: d.dataAttrs["senderLastName"],
+            fullName: d.dataAttrs["fullName"]
+        ) {
+            parsed.senderMasked = true
+        }
         parsed.e2eeKeys = decodeE2eeKeys(d.dataAttrs["e2eeKeys"])
         parsed.clientEncrypted = d.dataAttrs["clientEncrypted"] == "true"
         return parsed

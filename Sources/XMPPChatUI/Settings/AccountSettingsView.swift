@@ -40,6 +40,13 @@ public struct AccountSettingsView: View {
             }
 
             Section {
+                if configStore.config.isUserBlockEnabled {
+                    NavigationLink {
+                        BlockedUsersSettingsView()
+                    } label: {
+                        Text(UIStrings.t("settings.blockedUsers.title"))
+                    }
+                }
                 NavigationLink {
                     ManageDataView()
                 } label: {

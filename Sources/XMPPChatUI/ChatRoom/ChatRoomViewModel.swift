@@ -151,6 +151,14 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             object: nil
         )
 
+        // Moderation notices (blur / hide / delete / restore / mask).
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleModerationNotification(_:)),
+            name: NSNotification.Name("XMPPModerationNotice"),
+            object: nil
+        )
+
         // Message errors: a dedup <conflict/> confirms delivery, anything else fails the send.
         NotificationCenter.default.addObserver(
             self,
@@ -1298,7 +1306,8 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         
         // Match TypeScript: Only add if message has body
         // if (!message?.body) return;
-        guard !message.body.isEmpty else {
+        // A moderated message keeps its place even without a body.
+        guard !message.body.isEmpty || message.moderation != nil else {
             return
         }
         
@@ -1963,6 +1972,9 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
                 mediaData.attachments = multiAttachments
                 mediaData.caption = captionText
                 mediaData.e2eeKeys = sealedKeys.isEmpty ? nil : sealedKeys
+                let sensitivity = AuthAPI.sensitivity(of: results)
+                mediaData.isSensitive = sensitivity.isSensitive
+                mediaData.sensitiveCategory = sensitivity.category
 
                 // Add optimistic media message immediately (web parity).
                 // This guarantees the user sees the image even if server echo is delayed.
@@ -1994,12 +2006,17 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
                     attachments: multiAttachments,
                     caption: captionText
                 )
+                var optimistic = optimisticMediaMessage
+                if sensitivity.isSensitive {
+                    optimistic.isSensitive = true
+                    optimistic.sensitiveCategory = sensitivity.category
+                }
 
                 if !messages.contains(where: { msg in
                     msg.id == optimisticMediaMessage.id ||
                     msg.xmppId == optimisticMediaMessage.xmppId
                 }) {
-                    messages.append(optimisticMediaMessage)
+                    messages.append(optimistic)
                     room.messages = messages
                     MessageCache.shared.saveMessages(messages, forRoomJID: room.jid)
                 }
@@ -2022,6 +2039,21 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             } catch {
                 print("❌ ChatRoomViewModel.sendMediaFiles: Error - \(error.localizedDescription)")
                 print("   Error details: \(error)")
+                if AuthAPI.isUploadBlockedSensitive(error) {
+                    // Refused for explicit content: nothing was sent, nothing is retried.
+                    discardFailedMessage(messageId)
+                    ToastManager.shared.show(
+                        "\(UIStrings.t("ts.upload.blockedTitle")): \(UIStrings.t("ts.upload.blocked"))",
+                        type: .error,
+                        duration: 6
+                    )
+                    ConfigStore.shared.config.eventHandlers?.onMessageFailed?(MessageFailedEvent(
+                        message: "upload_blocked_sensitive",
+                        roomJID: room.jid,
+                        error: error,
+                        messageType: .media
+                    ))
+                }
             }
         }
     }
@@ -2340,6 +2372,62 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         }
     }
 
+    // MARK: - Moderation
+
+    @objc private func handleModerationNotification(_ notification: Notification) {
+        guard let notice = notification.userInfo?["notice"] as? ModerationNotice else { return }
+        Task { @MainActor [weak self] in
+            self?.applyModerationNotice(notice)
+        }
+    }
+
+    private func applyModerationNotice(_ notice: ModerationNotice) {
+        let bare = room.jid.components(separatedBy: "/").first ?? room.jid
+        guard notice.roomJID.caseInsensitiveCompare(bare) == .orderedSame else { return }
+        var restoreTargets: [String] = []
+        for index in messages.indices where Moderation.targets(notice, messages[index]) {
+            Moderation.apply(notice, to: &messages[index])
+            let m = messages[index]
+            if notice.action == .restore,
+               m.moderation?.action == .hidden || m.moderation?.action == .deleted || m.senderMasked == true {
+                restoreTargets.append(m.id)
+            }
+        }
+        room.messages = messages
+        MessageCache.shared.saveMessages(messages, forRoomJID: room.jid)
+        if !restoreTargets.isEmpty {
+            Task { await refreshFromArchive(ids: restoreTargets) }
+        }
+    }
+
+    /// Re-reads restored messages from the archive (50 per page, at most 4 pages) and replaces
+    /// only the stored copies with the same id. Nothing new is inserted.
+    private func refreshFromArchive(ids: [String]) async {
+        let numeric = ids.compactMap { Int64($0) }
+        guard let low = numeric.min(), let high = numeric.max() else { return }
+        var after = low - 1
+        for _ in 0..<4 {
+            let page = await client.operations.fetchHistoryPage(chatJID: room.jid, max: 50, after: after)
+            guard let fin = page.fin else { return }
+            for fresh in page.messages {
+                guard let index = messages.firstIndex(where: { $0.id == fresh.id }) else { continue }
+                let old = messages[index]
+                var merged = fresh
+                merged.reaction = old.reaction
+                merged.receivedBy = old.receivedBy
+                merged.activeMessage = old.activeMessage
+                merged.reply = old.reply
+                merged.numberOfReplies = old.numberOfReplies
+                merged.xmppId = fresh.xmppId ?? old.xmppId
+                messages[index] = merged
+            }
+            room.messages = messages
+            MessageCache.shared.saveMessages(messages, forRoomJID: room.jid)
+            guard let last = fin.last, !fin.complete, last < high, last > after else { return }
+            after = last
+        }
+    }
+
     // MARK: - Translation updates
 
     @objc private func handleTranslationNotification(_ notification: Notification) {
@@ -2409,9 +2497,33 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
 
     private func applyMessageError(_ info: MessageErrorInfo) {
         let bareRoom = room.jid.components(separatedBy: "/").first ?? room.jid
-        guard info.roomJID.isEmpty || info.roomJID.caseInsensitiveCompare(bareRoom) == .orderedSame else { return }
+        // A suspended-peer bounce may come from the peer's own JID: match the id in any room.
+        let sameRoom = info.roomJID.isEmpty || info.roomJID.caseInsensitiveCompare(bareRoom) == .orderedSame
+        guard sameRoom || info.peerSuspended else { return }
+        if info.peerSuspended, !sameRoom,
+           !messages.contains(where: { $0.id == info.id || $0.xmppId == info.id }) { return }
+        if info.peerSuspended {
+            // The recipient is suspended: in a 1:1 room the peer is the other member.
+            let selfLocal = (UserStore.shared.currentUser?.xmppUsername ?? currentUserId).components(separatedBy: "@").first
+            let peer = sameRoom
+                ? (room.members ?? []).first {
+                    ($0.xmppUsername ?? "").components(separatedBy: "@").first != selfLocal
+                }?.xmppUsername
+                : info.roomJID.components(separatedBy: "@").first
+            if let peer { TrustSafetyStore.shared.markSuspended(peer) }
+            let call = CallStore.shared.state
+            if call.direction == .outgoing, let callPeer = call.peerXmppUsername,
+               let peer, callPeer.components(separatedBy: "@").first == peer.components(separatedBy: "@").first {
+                CallStore.shared.setCallError(UIStrings.t("peer.suspended.notice"))
+            }
+        }
         guard let index = messages.firstIndex(where: { $0.id == info.id || $0.xmppId == info.id }) else { return }
-        if info.isDuplicateConflict {
+        if info.peerSuspended {
+            settleTrackedSend(messages[index])
+            messages[index].pending = false
+            messages[index].failed = true
+            messages[index].failedReason = "peer-suspended"
+        } else if info.isDuplicateConflict {
             // Server dedup dropped a resent copy: the first one is stored, so it is delivered.
             settleTrackedSend(messages[index])
             messages[index].pending = false

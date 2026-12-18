@@ -369,6 +369,21 @@ public class RoomStore: ObservableObject {
         saveToCache()
     }
 
+    /// Applies a moderation notice to every targeted message of the room.
+    public func applyModerationNotice(_ notice: ModerationNotice) {
+        let bare = notice.roomJID.components(separatedBy: "/").first ?? notice.roomJID
+        guard var room = rooms[bare] else { return }
+        var changed = false
+        for index in room.messages.indices where Moderation.targets(notice, room.messages[index]) {
+            Moderation.apply(notice, to: &room.messages[index])
+            changed = true
+        }
+        if changed {
+            rooms[bare] = room
+            saveToCache()
+        }
+    }
+
     /// Writes a translation result onto every copy whose id or client id is in `ids`.
     /// - Returns: whether any message matched.
     @discardableResult
@@ -596,6 +611,8 @@ public class RoomStore: ObservableObject {
 
             let senderLocal = msg.user.xmppUsername?
                 .components(separatedBy: "@").first ?? ""
+            // A blocked sender's messages never count toward unread.
+            if TrustSafetyStore.shared.isBlocked(senderLocal) { return acc }
             if !senderLocal.isEmpty, !currentUserLocal.isEmpty,
                senderLocal == currentUserLocal {
                 return acc

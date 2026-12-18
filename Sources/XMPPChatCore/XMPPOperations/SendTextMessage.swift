@@ -220,6 +220,13 @@ public class XMPPOperations {
         if let caption = data.caption, caption.contains(where: { !$0.isWhitespace }) {
             attributes["caption"] = caption
         }
+        // Only when flagged, so every other stanza stays byte-identical.
+        if data.isSensitive {
+            attributes["isSensitive"] = "true"
+            if let category = data.sensitiveCategory, !category.isEmpty {
+                attributes["sensitiveCategory"] = category
+            }
+        }
         return attributes
     }
     
@@ -358,6 +365,9 @@ public struct MediaMessageData {
     public var attachments: [MessageAttachment]?
     /// Text typed with the files, sent on the media message itself.
     public var caption: String?
+    /// Server flagged a file as sensitive: `isSensitive="true"` (+ `sensitiveCategory`) on `<data>`.
+    public var isSensitive = false
+    public var sensitiveCategory: String?
     
     public init(
         firstName: String,

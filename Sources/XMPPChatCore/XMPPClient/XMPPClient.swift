@@ -194,6 +194,7 @@ public class XMPPClient {
     // MARK: - Connection Management
     // Match TypeScript: async initializeClient()
     private func initializeClient() {
+        guard !reconnectSuppressed else { return }
         // Prevent multiple simultaneous connection attempts
         guard !isConnecting else {
             //NSlog("⚠️ Connection already in progress, skipping initializeClient")
@@ -391,10 +392,17 @@ public class XMPPClient {
         }
     }
     
+    /// Set when the API reports the account suspended or archived: no reconnects from then on.
+    public var reconnectSuppressed = false
+
     private func reconnect() async {
         presencesReady = false
         
         guard !reconnecting else { return }
+        guard !reconnectSuppressed else {
+            logStep("reconnect:suppressed-account-blocked")
+            return
+        }
         guard isBrowserOnline() else {
             logStep("reconnect:skipped-offline")
             return
@@ -1111,7 +1119,7 @@ extension XMPPClient: XMPPStreamDelegate {
         // "phantom unread" in an otherwise empty room (lastMessage =
         // nil, yet unread > 0).
         let trimmedBody = message.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedBody.isEmpty && message.isMediafile != "true" {
+        if trimmedBody.isEmpty && message.isMediafile != "true" && message.moderation == nil {
             print("⏭️ processIncomingMessage skipped — empty body, not media — id=\(message.id) room=\(roomJID)")
             return
         }

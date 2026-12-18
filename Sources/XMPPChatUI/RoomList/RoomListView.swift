@@ -52,6 +52,7 @@ public struct RoomListView: View {
     @State private var pushNavRoomBareJID: String?
     @State private var roomPendingLeave: Room?
     @State private var roomPendingReport: Room?
+    @ObservedObject private var trustSafety: TrustSafetyStore = .shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     public init(viewModel: RoomListViewModel, singleRoomJID: String? = nil, hideRoomList: Bool = false) {
@@ -138,6 +139,13 @@ public struct RoomListView: View {
             }
         }
         .overlay(ToastContainer(manager: .shared).allowsHitTesting(false))
+        .overlay {
+            // Suspended or archived account: the notice replaces the chat.
+            if let blocked = trustSafety.currentAccountBlock {
+                AccountBlockedNoticeView(info: blocked)
+            }
+        }
+        .onAppear { trustSafety.hydrateBlockedUsersIfNeeded() }
     }
 
     /// Side-by-side uses the columns style: the list stays on the left and the
@@ -224,16 +232,22 @@ public struct RoomListView: View {
                                 }
                                 .tint(.indigo)
                             }
-                            Button {
-                                roomPendingReport = room
-                            } label: {
-                                Label("Report", systemImage: "exclamationmark.bubble")
+                            // Moderators get no Report or Leave; app rooms leave only when removable.
+                            if !room.isModerator {
+                                Button {
+                                    roomPendingReport = room
+                                } label: {
+                                    Label("Report", systemImage: "exclamationmark.bubble")
+                                }
+                                .tint(.orange)
                             }
-                            .tint(.orange)
-                            Button(role: .destructive) {
-                                roomPendingLeave = room
-                            } label: {
-                                Label("Leave", systemImage: "rectangle.portrait.and.arrow.right")
+                            if !room.isModerator,
+                               Room.canLeave(jid: room.jid, defaultRooms: ConfigStore.shared.config.defaultRooms) {
+                                Button(role: .destructive) {
+                                    roomPendingLeave = room
+                                } label: {
+                                    Label("Leave", systemImage: "rectangle.portrait.and.arrow.right")
+                                }
                             }
                         }
                     }
@@ -325,10 +339,16 @@ public struct RoomListView: View {
     }
     
     private var filteredRooms: [Room] {
+        // Private rooms with a blocked peer stay hidden (web blocked filter).
+        let own = UserStore.shared.currentUser?.xmppUsername
+        let visible = viewModel.rooms.filter { room in
+            guard let peer = room.peerMember(selfXmppUsername: own) else { return true }
+            return !trustSafety.isBlocked(peer.xmppUsername)
+        }
         let rooms = if searchText.isEmpty {
-            viewModel.rooms
+            visible
         } else {
-            viewModel.rooms.filter { room in
+            visible.filter { room in
                 room.title.localizedCaseInsensitiveContains(searchText) ||
                 room.lastMessage?.body.localizedCaseInsensitiveContains(searchText) ?? false
             }
@@ -520,8 +540,10 @@ struct RoomListItemView: View {
     
     var body: some View {
         HStack(spacing: 12) {
-            // Room Icon
-            if let icon = room.icon, let url = URL(string: icon) {
+            // Room Icon (a 1:1 room without one shows the peer's photo)
+            if let icon = (room.icon?.isEmpty == false ? room.icon : nil)
+                ?? room.peerAvatar(selfXmppUsername: UserStore.shared.currentUser?.xmppUsername, usersSet: RoomStore.shared.usersSet),
+               let url = SecureFileURL.currentURL(icon) {
                 AsyncImage(url: url) { image in
                     image
                         .resizable()
@@ -548,6 +570,9 @@ struct RoomListItemView: View {
                     Text(room.title)
                         .font(.headline)
                         .lineLimit(1)
+                    if TrustSafetyStore.shared.isSuspended(room.peerMember(selfXmppUsername: UserStore.shared.currentUser?.xmppUsername)?.xmppUsername) {
+                        SuspendedBadge()
+                    }
                     
                     Spacer()
                     
@@ -633,6 +658,8 @@ struct RoomListItemView: View {
         // stanza right after the user typed.
         if let lastMessage = room.messages.reversed().first(where: { msg in
             guard msg.isDeleted != true else { return false }
+            // A moderated message is still the latest even without a body.
+            if msg.moderation?.action == .hidden || msg.moderation?.action == .blur { return true }
             let trimmed = msg.body.trimmingCharacters(in: .whitespacesAndNewlines)
             return !trimmed.isEmpty
         }) {
@@ -713,7 +740,7 @@ struct RoomListItemView: View {
         if let lastMessage = getLastMessage(from: room) {
             HStack(spacing: 4) {
                 // Show sender name if it's not empty
-                let senderName = lastMessage.user.fullName
+                let senderName = lastMessage.senderMasked == true ? UIStrings.t("user.suspendedAccount") : lastMessage.user.fullName
                 if !senderName.isEmpty {
                     Text("\(senderName): ")
                         .font(.subheadline)
@@ -722,10 +749,17 @@ struct RoomListItemView: View {
                         .lineLimit(1)
                 }
                 
-                Text(lastMessage.body)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
+                if let key = ModeratedMessageView<EmptyView>.previewText(lastMessage.moderation) {
+                    Text(UIStrings.t(key))
+                        .font(.subheadline.italic())
+                        .foregroundColor(.secondary.opacity(0.7))
+                        .lineLimit(1)
+                } else {
+                    Text(lastMessage.body)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
             }
         } else {
             Text("No messages yet")

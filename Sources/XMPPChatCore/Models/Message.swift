@@ -70,6 +70,15 @@ public struct Message: Codable, Identifiable, Equatable {
     public var e2eeKeys: [String]?
     /// True when the attachments of this message are sealed (client-side encrypted).
     public var clientEncrypted: Bool?
+    /// The media was flagged sensitive by the server (`<data isSensitive="true">`). Covered until revealed.
+    public var isSensitive: Bool?
+    public var sensitiveCategory: String?
+    /// Moderation state of this message (`<moderation xmlns="urn:ethora:moderation">`).
+    public var moderation: MessageModeration?
+    /// The sender is a suspended account: neutral name and avatar, no profile.
+    public var senderMasked: Bool?
+    /// Why a send failed when it is not a plain timeout, e.g. "peer-suspended" (no Retry then).
+    public var failedReason: String?
     /// The server is translating this message (`<translation-pending xmlns="ethora:translate"/>`
     /// or an on-demand request). Session only: never written to the cache, so a restart never
     /// shows a stale "Translating...".

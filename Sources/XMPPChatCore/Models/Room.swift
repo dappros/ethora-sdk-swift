@@ -18,6 +18,7 @@ public struct RoomMember: Codable, Identifiable, Equatable {
     public var role: String?
     public var lastActive: Int64?
     public var description: String?
+    public var profileImage: String?
     
     // Custom CodingKeys to map _id from API to id
     enum CodingKeys: String, CodingKey {
@@ -31,6 +32,7 @@ public struct RoomMember: Codable, Identifiable, Equatable {
         case role
         case lastActive
         case description
+        case profileImage
     }
     
     // Custom decoder to handle _id -> id mapping
@@ -46,6 +48,7 @@ public struct RoomMember: Codable, Identifiable, Equatable {
         self.role = try container.decodeIfPresent(String.self, forKey: .role)
         self.lastActive = try container.decodeIfPresent(Int64.self, forKey: .lastActive)
         self.description = try container.decodeIfPresent(String.self, forKey: .description)
+        self.profileImage = try container.decodeIfPresent(String.self, forKey: .profileImage)
     }
     
     // Custom encoder to handle id -> _id mapping
@@ -61,6 +64,7 @@ public struct RoomMember: Codable, Identifiable, Equatable {
         try container.encodeIfPresent(role, forKey: .role)
         try container.encodeIfPresent(lastActive, forKey: .lastActive)
         try container.encodeIfPresent(description, forKey: .description)
+        try container.encodeIfPresent(profileImage, forKey: .profileImage)
     }
     
     public init(
@@ -73,8 +77,10 @@ public struct RoomMember: Codable, Identifiable, Equatable {
         name: String? = nil,
         role: String? = nil,
         lastActive: Int64? = nil,
-        description: String? = nil
+        description: String? = nil,
+        profileImage: String? = nil
     ) {
+        self.profileImage = profileImage
         self.firstName = firstName
         self.lastName = lastName
         self.xmppUsername = xmppUsername
@@ -126,6 +132,8 @@ public struct Room: Codable, Identifiable, Equatable {
     /// End-to-end encrypted room (OMEMO 2), as the backend reports it on GET /chats/my.
     /// Set when the room is created and never changed.
     public var e2ee: Bool?
+    /// For `config.defaultRooms` entries: the user may leave this app room (default false).
+    public var removable: Bool?
     
     public init(
         id: String,
@@ -308,3 +316,66 @@ public extension Room {
     }
 }
 
+
+// MARK: - 1:1 peer (web ChatRoomItem / ChatHeader peer avatar)
+
+extension Room {
+    /// The other member of a private room, nil for any other room.
+    public func peerMember(selfXmppUsername: String?) -> RoomMember? {
+        guard type == .private else { return nil }
+        let own = (selfXmppUsername ?? "").components(separatedBy: "@").first?.lowercased() ?? ""
+        return (members ?? []).first {
+            let local = ($0.xmppUsername ?? "").components(separatedBy: "@").first?.lowercased() ?? ""
+            return !local.isEmpty && local != own
+        }
+    }
+
+    /// Avatar for a 1:1 room without its own icon: the peer's photo, from the member or the users set.
+    public func peerAvatar(selfXmppUsername: String?, usersSet: [String: RoomMember]) -> String? {
+        guard (icon ?? "").isEmpty, let peer = peerMember(selfXmppUsername: selfXmppUsername) else { return nil }
+        let xmpp = peer.xmppUsername ?? ""
+        let local = xmpp.components(separatedBy: "@").first ?? xmpp
+        return [peer.profileImage, usersSet[xmpp]?.profileImage, usersSet[local]?.profileImage]
+            .compactMap { $0 }
+            .first { !$0.isEmpty }
+    }
+}
+
+// MARK: - Fresh profile (web cc73576f)
+
+extension User {
+    /// The profile to show for a message sender: the users-set entry first (by xmppUsername or
+    /// localpart), per field falling back to the message's own (often stale) copy of the sender.
+    public static func freshProfile(sender: User, usersSet: [String: RoomMember]) -> User {
+        let xmpp = sender.xmppUsername ?? ""
+        let local = xmpp.components(separatedBy: "@").first ?? xmpp
+        guard let entry = usersSet[xmpp] ?? usersSet[local] else { return sender }
+        var user = sender
+        user.firstName = entry.firstName ?? sender.firstName
+        user.lastName = entry.lastName ?? sender.lastName
+        let full = "\(user.firstName ?? "") \(user.lastName ?? "")".trimmingCharacters(in: .whitespaces)
+        user.name = full.isEmpty ? (entry.name ?? sender.name) : full
+        if let image = entry.profileImage, !image.isEmpty { user.profileImage = image }
+        user.description = entry.description ?? sender.description
+        user.xmppUsername = entry.xmppUsername ?? (xmpp.isEmpty ? nil : xmpp)
+        user.userJID = entry.jid ?? sender.userJID
+        return user
+    }
+}
+
+// MARK: - Leave policy (web canLeaveRoom.ts)
+
+extension Room {
+    /// A room listed in `defaultRooms` can be left only when marked `removable`; any other room can.
+    public static func canLeave(jid: String, defaultRooms: [Room]?) -> Bool {
+        let bare = (jid.components(separatedBy: "/").first ?? jid).lowercased()
+        guard !bare.isEmpty else { return true }
+        guard let entry = (defaultRooms ?? []).first(where: {
+            ($0.jid.components(separatedBy: "/").first ?? $0.jid).lowercased() == bare
+        }) else { return true }
+        return entry.removable == true
+    }
+
+    /// Room moderators manage the room: no Leave or Report for them.
+    public var isModerator: Bool { (role ?? "").lowercased() == "moderator" }
+}

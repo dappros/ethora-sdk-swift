@@ -28,6 +28,13 @@ extension RoomsAPI {
             appId: appId,
             didRefresh: didRefresh
         )
+        if let blocked = response.blockedUsers {
+            await MainActor.run {
+                if ConfigStore.shared.config.isUserBlockEnabled {
+                    TrustSafetyStore.shared.setBlockedUsers(blocked.compactMap(\.xmppUsername))
+                }
+            }
+        }
         return response.items.compactMap { Room(apiRoom: $0, conferenceDomain: resolvedConference) }
     }
 
@@ -104,14 +111,20 @@ extension RoomsAPI {
             let result: ApiRoom
         }
 
-        let response: PostPrivateRoomResponse = try await performRequest(
-            url: url,
-            method: "POST",
-            body: body,
-            baseURL: resolvedBaseURL,
-            appId: appId,
-            didRefresh: didRefresh
-        )
+        let response: PostPrivateRoomResponse
+        do {
+            response = try await performRequest(
+                url: url,
+                method: "POST",
+                body: body,
+                baseURL: resolvedBaseURL,
+                appId: appId,
+                didRefresh: didRefresh
+            )
+        } catch let error as RoomsAPIError {
+            try await TrustSafetyAPI.rethrowPeerSuspended(error, usernames: [username])
+            throw error
+        }
         return response.result
     }
 

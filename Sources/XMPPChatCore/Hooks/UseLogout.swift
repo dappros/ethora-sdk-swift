@@ -90,6 +90,7 @@ public final class LogoutManager {
             OutboundSendTracker.shared.clearAll()
             PendingTranslationBuffer.shared.clear()
             OnDemandTranslation.shared.reset()
+            TrustSafetyStore.shared.reset()
             // Unread/last-read keys are maintained by UseUnreadMessagesCounter
             // directly through UserDefaults — clear them here so they don't
             // leak between sessions of two different users.

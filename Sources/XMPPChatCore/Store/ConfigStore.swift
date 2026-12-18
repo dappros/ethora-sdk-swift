@@ -55,6 +55,18 @@ public class ConfigStore: ObservableObject {
         if let videoCalls = partialConfig.videoCalls {
             config.videoCalls = videoCalls
         }
+        if let features = partialConfig.features {
+            config.features = features
+        }
+        if let disableUserBlock = partialConfig.disableUserBlock {
+            config.disableUserBlock = disableUserBlock
+        }
+        if let disableSuspendedPeers = partialConfig.disableSuspendedPeers {
+            config.disableSuspendedPeers = disableSuspendedPeers
+        }
+        if let onAccountBlocked = partialConfig.onAccountBlocked {
+            config.onAccountBlocked = onAccountBlocked
+        }
         if let attachments = partialConfig.attachments {
             config.attachments = attachments
         }

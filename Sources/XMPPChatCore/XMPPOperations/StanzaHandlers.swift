@@ -341,16 +341,25 @@ public class StanzaHandlers {
     }
     
     /// Handle presence in room (onPresenceInRoom from TypeScript)
-    public func onPresenceInRoom(_ stanza: XMPPStanza) {
-        // Match TypeScript: stanza.attrs.id === 'presenceInRoom' && !stanza.getChild('error')
-        guard stanza.attributes["id"] == "presenceInRoom",
+    public func onPresenceInRoom(_ stanza: XMPPStanza, ownUsername: String = "") {
+        // Web onPresenceInRoom: our join answer (id starts with presenceInRoom), no error.
+        guard (stanza.attributes["id"] ?? "").hasPrefix("presenceInRoom"),
               stanza.getChild("error") == nil else {
             return
         }
         
         let from = stanza.attributes["from"] ?? ""
         let roomJID = from.components(separatedBy: "/").first ?? ""
-        let role = stanza.getChild("x")?.getChild("item")?.attributes["role"] ?? ""
+        let x = stanza.children.first { $0.name == "x" && $0.attributes["xmlns"] == "http://jabber.org/protocol/muc#user" }
+            ?? stanza.getChild("x")
+        // Own presence: status 110, or the nick is our username (case-insensitive).
+        if !ownUsername.isEmpty, stanza.name == "presence" {
+            let nick = from.components(separatedBy: "/").dropFirst().first?.lowercased() ?? ""
+            let own = (ownUsername.components(separatedBy: "@").first ?? ownUsername).lowercased()
+            let has110 = x?.getChildren("status").contains { $0.attributes["code"] == "110" } ?? false
+            guard has110 || nick == own else { return }
+        }
+        let role = x?.getChild("item")?.attributes["role"] ?? ""
         onPresenceInRoom?(roomJID, role)
     }
     
