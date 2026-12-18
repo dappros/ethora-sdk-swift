@@ -302,10 +302,9 @@ public class XMPPOperations {
         
         let dataStanza = XMPPStanza(
             name: "data",
-            attributes: [
-                "senderFirstName": data.firstName,
-                "senderLastName": data.lastName
-            ]
+            attributes: Self.reactionDataAttributes(
+                data: data, senderJID: stream.jid ?? "", roomJid: roomJid, reactionsList: reactionsList
+            )
         )
         
         let storeStanza = XMPPStanza(name: "store", attributes: ["xmlns": "urn:xmpp:hints"])
@@ -324,6 +323,34 @@ public class XMPPOperations {
         stream.send(messageStanza)
     }
     
+    /// Max characters of the target text quoted in a reaction push (web REACTION_MESSAGE_TEXT_MAX).
+    public static let reactionMessageTextMax = 120
+
+    /// `<data>` of a reaction (web sendMessageReaction): the push hints ride only when `push` is
+    /// asked and the resulting list is not empty; the quoted text is empty in an encrypted room.
+    public static func reactionDataAttributes(
+        data: ReactionData,
+        senderJID: String,
+        roomJid: String,
+        reactionsList: [String]
+    ) -> [String: String] {
+        var attributes = [
+            "senderFirstName": data.firstName,
+            "senderLastName": data.lastName,
+            "senderJID": senderJID,
+            "roomJid": roomJid,
+        ]
+        if let photo = data.photoURL, !photo.isEmpty { attributes["photoURL"] = photo }
+        guard data.push, !reactionsList.isEmpty else { return attributes }
+        attributes["push"] = "true"
+        attributes["messageAuthor"] = data.messageAuthor ?? ""
+        attributes["messageText"] = data.encrypted ? "" : String((data.messageText ?? "").prefix(reactionMessageTextMax))
+        attributes["isMediafile"] = data.isMediafile ?? ""
+        attributes["mimetype"] = data.mimetype ?? ""
+        attributes["fileName"] = data.fileName ?? ""
+        return attributes
+    }
+
     public func sendTypingRequest(chatId: String, fullName: String, start: Bool) {
         guard let stream = client?.xmppStream else { return }
         
@@ -425,6 +452,17 @@ public struct MediaMessageData {
 public struct ReactionData {
     public let firstName: String
     public let lastName: String
+    public var photoURL: String?
+    /// Ask the server to push the reaction to the target's author (an emoji was ADDED).
+    public var push = false
+    /// Target author xmpp id, and the target's text / file fields quoted in the push.
+    public var messageAuthor: String?
+    public var messageText: String?
+    public var isMediafile: String?
+    public var mimetype: String?
+    public var fileName: String?
+    /// End-to-end encrypted room: never quote the text.
+    public var encrypted = false
     
     public init(firstName: String, lastName: String) {
         self.firstName = firstName

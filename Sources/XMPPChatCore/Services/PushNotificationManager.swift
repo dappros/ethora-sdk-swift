@@ -13,6 +13,7 @@
 //
 
 import Foundation
+import Combine
 
 @MainActor
 public final class PushNotificationManager {
@@ -49,6 +50,7 @@ public final class PushNotificationManager {
         let appId: String
         let xmppUsername: String
         let gateway: Bool
+        var language: String? = nil
     }
 
     private struct Session {
@@ -141,7 +143,30 @@ public final class PushNotificationManager {
     }
 
     /// Bind the live XMPP client, used for room subscriptions.
+    private var languageObserver: AnyCancellable?
+
+    /// Re-posts the token when the push language changes while signed in.
+    private func observeLanguage() {
+        guard languageObserver == nil else { return }
+        languageObserver = LanguagePreferences.shared.objectWillChange
+            .merge(with: ConfigStore.shared.objectWillChange)
+            .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, !self.registered.isEmpty else { return }
+                Task { try? await self.registerNow() }
+            }
+    }
+
+    /// Reaction pushes are silent and never shown while the app is in front (web 251c5cda).
+    /// Hosts call this from `userNotificationCenter(_:willPresent:)`.
+    public nonisolated static func shouldPresentInForeground(_ userInfo: [AnyHashable: Any]) -> Bool {
+        let type = (userInfo["type"] as? String) ?? ((userInfo["data"] as? [String: Any])?["type"] as? String) ?? ""
+        return type.lowercased() != "reaction"
+    }
+
     public func attachClient(_ client: XMPPClient) {
+        observeLanguage()
+        AppBadgeSync.shared.start()
         self.client = client
         Task { await self.refreshRoomPushSubscriptions() }
     }
@@ -255,7 +280,7 @@ public final class PushNotificationManager {
                 // Same user, new token: release the old one first.
                 if let previous = registered[slot], previous.xmppUsername == session.xmppUsername {
                     registered[slot] = nil
-                    if !previous.gateway {
+                    if !previous.gateway, previous.token != token.token {
                         try? await releaseOnServer(previous, authToken: session.authToken)
                     }
                 }
@@ -276,6 +301,24 @@ public final class PushNotificationManager {
             && current.gateway == session.isGateway
             && current.appId == session.appId
             && current.xmppUsername == session.xmppUsername
+            // A new reader language re-posts the same token (no unregister first).
+            && (session.isGateway || current.language == Self.pushLanguage())
+    }
+
+    /// Language for push texts: reader locale, interface locale, the chat language picked in the
+    /// SDK, then the app language. Nil when none (the field is left out).
+    static func pushLanguage() -> String? {
+        resolvePushLanguage(
+            config: ConfigStore.shared.config,
+            chatLanguage: LanguagePreferences.shared.chatLanguage,
+            uiLocale: LanguagePreferences.shared.uiLocale
+        )
+    }
+
+    nonisolated static func resolvePushLanguage(config: ChatConfig, chatLanguage: String?, uiLocale: String?) -> String? {
+        [config.translates?.readerLocale, config.i18n?.locale, chatLanguage, uiLocale]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
     }
 
     private func register(_ token: HeldToken, slot: Slot, session: Session) async throws {
@@ -295,21 +338,103 @@ public final class PushNotificationManager {
                 authToken: session.authToken
             )
         } else {
-            try await PushAPI.registerPushSubscription(
-                appId: session.appId,
-                registrationToken: token.token,
-                tokenType: token.tokenType,
-                deviceType: .ios
-            )
+            do {
+                try await PushAPI.registerPushSubscription(
+                    appId: session.appId,
+                    registrationToken: token.token,
+                    tokenType: token.tokenType,
+                    deviceType: .ios,
+                    language: Self.pushLanguage(),
+                    deviceId: PushInstallStore.deviceId()
+                )
+            } catch {
+                lastError = (error.localizedDescription, Date())
+                throw error
+            }
+            await releaseReplacedTokens(token, session: session)
         }
         registered[slot] = ServerRegistration(
             token: token.token,
             tokenType: token.tokenType,
             appId: session.appId,
             xmppUsername: session.xmppUsername,
-            gateway: session.isGateway
+            gateway: session.isGateway,
+            language: session.isGateway ? nil : Self.pushLanguage()
         )
+        registeredAt[slot] = Date()
         print("[Push] \(token.tokenType.rawValue) token registered\(session.isGateway ? " (gateway)" : " for app \(session.appId)")")
+    }
+
+    /// After a registration: earlier tokens of this install for the same slot and account are
+    /// released (dropped on success, 404, 410 or 422; kept for a later retry otherwise). Then the
+    /// new token is remembered.
+    private func releaseReplacedTokens(_ token: HeldToken, session: Session) async {
+        let server = (try? await AppConfig.resolveBaseURL(nil))?.absoluteString ?? ""
+        let current = RememberedPushRegistration(
+            token: token.token,
+            tokenType: token.tokenType.rawValue,
+            appId: session.appId,
+            xmppUsername: session.xmppUsername,
+            server: server
+        )
+        var entries = PushInstallStore.remembered()
+        for stale in PushInstallStore.stale(entries, current: current) {
+            do {
+                try await PushAPI.releasePushSubscription(appId: stale.appId, registrationToken: stale.token, authToken: session.authToken)
+                entries.removeAll { $0 == stale }
+            } catch PushAPIError.httpError(let status, _) where [404, 410, 422].contains(status) {
+                entries.removeAll { $0 == stale }
+            } catch {
+                print("[Push] releasing a replaced token failed, kept for later: \(error.localizedDescription)")
+            }
+        }
+        entries.removeAll { $0 == current }
+        entries.append(current)
+        PushInstallStore.saveRemembered(entries)
+    }
+
+    // MARK: - Diagnostics (RN getPushDiagnostics)
+
+    private var lastError: (message: String, at: Date)?
+    private var registeredAt: [Slot: Date] = [:]
+
+    public struct PushDiagnostics {
+        public struct TokenInfo {
+            public let tokenType: String
+            public let tokenTail: String
+            public let registered: Bool
+            public let registeredAt: Date?
+        }
+        public let signedIn: Bool
+        public let disabled: Bool
+        public let deviceTail: String?
+        public let tokens: [TokenInfo]
+        public let lastError: (message: String, at: Date)?
+    }
+
+    public func getPushDiagnostics() -> PushDiagnostics {
+        let session = readSession()
+        let tokens = [Slot.chat, .voip].compactMap { slot -> PushDiagnostics.TokenInfo? in
+            guard let token = held[slot] else { return nil }
+            return PushDiagnostics.TokenInfo(
+                tokenType: token.tokenType.rawValue,
+                tokenTail: String(token.token.suffix(12)),
+                registered: registered[slot]?.token == token.token,
+                registeredAt: registeredAt[slot]
+            )
+        }
+        return PushDiagnostics(
+            signedIn: !session.authToken.isEmpty,
+            disabled: session.pushDisabled,
+            deviceTail: PushInstallStore.deviceId().map { String($0.suffix(6)) },
+            tokens: tokens,
+            lastError: lastError
+        )
+    }
+
+    /// The install's device id, for hosts that register tokens themselves.
+    public func getPushDeviceId() -> String? {
+        PushInstallStore.deviceId()
     }
 
     private func releaseOnServer(_ entry: ServerRegistration, authToken: String) async throws {

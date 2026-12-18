@@ -223,3 +223,85 @@ final class RotationRecorder {
         presented.append(token)
     }
 }
+
+// MARK: - Delta 2612: language, deviceId, remembered tokens, reaction pushes, badge
+
+@MainActor
+final class PushDelta2612Tests: NetworkTestCase {
+
+    func testRegistrationCarriesLanguageAndDeviceIdInOrder() async throws {
+        StubURLProtocol.replies = [.empty(200)]
+        try await PushAPI.registerPushSubscription(
+            appId: "app1", registrationToken: "fcm-1", tokenType: .fcm, deviceType: .ios,
+            authToken: "t", language: " fr-CA ", deviceId: String(repeating: "a", count: 32)
+        )
+        let body = StubURLProtocol.captured.first?.body ?? [:]
+        XCTAssertEqual(body["language"] as? String, "fr-CA")
+        XCTAssertEqual(body["deviceId"] as? String, String(repeating: "a", count: 32))
+    }
+
+    func testRefusedFieldsAreDroppedOneByOne() async throws {
+        StubURLProtocol.replies = [
+            .json(422, ["error": "\"deviceId\" is not allowed"]),
+            .json(422, ["error": "\"language\" is not allowed"]),
+            .empty(200),
+        ]
+        try await PushAPI.registerPushSubscription(
+            appId: "app1", registrationToken: "fcm-1", tokenType: .fcm, deviceType: .ios,
+            authToken: "t", language: "fr", deviceId: String(repeating: "b", count: 32)
+        )
+        XCTAssertEqual(StubURLProtocol.captured.count, 3)
+        let last = StubURLProtocol.captured[2].body ?? [:]
+        XCTAssertNil(last["deviceId"])
+        XCTAssertNil(last["language"])
+        XCTAssertEqual(last["tokenType"] as? String, "fcm")
+    }
+
+    func testPushLanguagePriority() {
+        var config = ChatConfig()
+        config.i18n = I18nConfig(locale: "es")
+        XCTAssertEqual(PushNotificationManager.resolvePushLanguage(config: config, chatLanguage: "fr", uiLocale: "pt"), "es")
+        config.translates = TranslationsConfig(enabled: true, readerLocale: "fr-CA")
+        XCTAssertEqual(PushNotificationManager.resolvePushLanguage(config: config, chatLanguage: "fr", uiLocale: nil), "fr-CA")
+        XCTAssertNil(PushNotificationManager.resolvePushLanguage(config: ChatConfig(), chatLanguage: " ", uiLocale: nil))
+    }
+
+    func testStaleTokensAreOnlyTheSameSlotAndAccount() {
+        let current = RememberedPushRegistration(token: "new", tokenType: "apns", appId: "a", xmppUsername: "u", server: "s")
+        let entries = [
+            RememberedPushRegistration(token: "old", tokenType: "fcm", appId: "a", xmppUsername: "u", server: "s"),
+            RememberedPushRegistration(token: "voip", tokenType: "apns-voip", appId: "a", xmppUsername: "u", server: "s"),
+            RememberedPushRegistration(token: "other", tokenType: "apns", appId: "a", xmppUsername: "v", server: "s"),
+            RememberedPushRegistration(token: "far", tokenType: "apns", appId: "a", xmppUsername: "u", server: "t"),
+            current,
+        ]
+        XCTAssertEqual(PushInstallStore.stale(entries, current: current).map(\.token), ["old"])
+        XCTAssertTrue(PushInstallStore.isValidDeviceId(String(repeating: "0f", count: 16)))
+        XCTAssertFalse(PushInstallStore.isValidDeviceId("ABC"))
+    }
+
+    func testReactionPushHints() {
+        var data = ReactionData(firstName: "A", lastName: "B")
+        XCTAssertNil(XMPPOperations.reactionDataAttributes(data: data, senderJID: "me@x/r", roomJid: "r@c", reactionsList: [":+1:"])["push"])
+        data.push = true
+        data.messageAuthor = "bob"
+        data.messageText = String(repeating: "x", count: 200)
+        var attrs = XMPPOperations.reactionDataAttributes(data: data, senderJID: "me@x/r", roomJid: "r@c", reactionsList: [":+1:"])
+        XCTAssertEqual(attrs["push"], "true")
+        XCTAssertEqual(attrs["messageText"]?.count, 120)
+        XCTAssertEqual(attrs["roomJid"], "r@c")
+        // Removing the last emoji never pushes; an encrypted room never quotes the text.
+        XCTAssertNil(XMPPOperations.reactionDataAttributes(data: data, senderJID: "", roomJid: "r@c", reactionsList: [])["push"])
+        data.encrypted = true
+        attrs = XMPPOperations.reactionDataAttributes(data: data, senderJID: "", roomJid: "r@c", reactionsList: [":+1:"])
+        XCTAssertEqual(attrs["messageText"], "")
+    }
+
+    func testBadgeTotal() {
+        var a = Room(id: "a", jid: "a@c", name: "a", title: "a", lastViewedTimestamp: nil, unreadMessages: 2)
+        let b = Room(id: "b", jid: "b@c", name: "b", title: "b", lastViewedTimestamp: nil, unreadMessages: 3)
+        XCTAssertEqual(AppBadgeSync.total([a, b]), 5)
+        a.unreadMessages = 0
+        XCTAssertEqual(AppBadgeSync.total([a]), 0)
+    }
+}

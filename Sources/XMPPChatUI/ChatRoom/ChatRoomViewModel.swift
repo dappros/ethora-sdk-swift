@@ -2668,7 +2668,21 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             newReactions.append(emoji)
         }
 
-        let reactionData = ReactionData(firstName: firstName, lastName: lastName)
+        var reactionData = ReactionData(firstName: firstName, lastName: lastName)
+        reactionData.photoURL = user.profileImage
+        // Push the reaction to the target's author when an emoji is added to someone else's message.
+        let author = currentMessage?.user.xmppUsername ?? ""
+        let authorLocal = author.components(separatedBy: "@").first?.lowercased() ?? ""
+        let selfLocal = reactorKey.components(separatedBy: "@").first?.lowercased() ?? ""
+        if newReactions.contains(emoji), !authorLocal.isEmpty, authorLocal != selfLocal, let target = currentMessage {
+            reactionData.push = true
+            reactionData.messageAuthor = author
+            reactionData.messageText = target.body
+            reactionData.isMediafile = target.isMediafile
+            reactionData.mimetype = target.mimetype
+            reactionData.fileName = target.originalName ?? target.fileName
+            reactionData.encrypted = room.e2ee == true
+        }
         client.operations.sendMessageReaction(
             messageId: messageId,
             roomJid: room.jid,
