@@ -227,6 +227,29 @@ public struct RoomInfoModal: View {
                     }
                     .padding(.leading, 16)
                     
+                    // Media of the loaded history, newest first (RN ChatMediaGrid).
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(UIStrings.t("modal.chatProfile.media")).font(.headline)
+                        if mediaItems.isEmpty {
+                            Text(UIStrings.t("modal.chatProfile.mediaEmpty"))
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        } else {
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
+                                ForEach(mediaItems, id: \.self) { link in
+                                    AsyncImage(url: SecureFileURL.currentURL(link)) { image in
+                                        image.resizable().scaledToFill()
+                                    } placeholder: {
+                                        Color.gray.opacity(0.2)
+                                    }
+                                    .frame(height: 72)
+                                    .clipped()
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+
                     // Members List
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
@@ -421,6 +444,18 @@ public struct RoomInfoModal: View {
             } message: { member in
                 Text("\(getFullName(for: member)) will no longer be able to read or send messages in this chat.")
             }
+        }
+    }
+
+    /// Preview links of every image and video in the loaded history, newest first. Skips deleted,
+    /// pending, client-encrypted and id-less messages.
+    private var mediaItems: [String] {
+        room.messages.reversed().flatMap { message -> [String] in
+            guard message.isDeleted != true, message.pending != true, message.clientEncrypted != true,
+                  !message.id.isEmpty, message.isSensitive != true else { return [] }
+            return message.mediaAttachments
+                .filter { $0.isImage || $0.isVideo }
+                .compactMap { file in [file.locationPreview, file.location].compactMap { $0 }.first { !$0.isEmpty } }
         }
     }
 

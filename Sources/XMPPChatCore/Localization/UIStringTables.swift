@@ -517,6 +517,9 @@ enum UIStringTables {
         "booking.error.callsOff": "Calls are turned off",
         "booking.error.joinFailed": "Could not start the call",
         "booking.error.openLink": "Could not open the link",
+        "modal.leaveChat.descriptionNamed": "Are you sure you want to leave {name}?",
+        "modal.chatProfile.media": "Media",
+        "modal.chatProfile.mediaEmpty": "No photos or videos yet",
     ]
 
     // MARK: - fr
@@ -1026,6 +1029,9 @@ enum UIStringTables {
         "booking.error.callsOff": "Les appels sont désactivés",
         "booking.error.joinFailed": "Impossible de démarrer l'appel",
         "booking.error.openLink": "Impossible d'ouvrir le lien",
+        "modal.leaveChat.descriptionNamed": "Voulez-vous vraiment quitter {name} ?",
+        "modal.chatProfile.media": "Médias",
+        "modal.chatProfile.mediaEmpty": "Aucune photo ni vidéo pour l'instant",
     ]
 
     // MARK: - es
@@ -1535,6 +1541,9 @@ enum UIStringTables {
         "booking.error.callsOff": "Las llamadas están desactivadas",
         "booking.error.joinFailed": "No se pudo iniciar la llamada",
         "booking.error.openLink": "No se pudo abrir el enlace",
+        "modal.leaveChat.descriptionNamed": "¿Seguro que quieres salir de {name}?",
+        "modal.chatProfile.media": "Multimedia",
+        "modal.chatProfile.mediaEmpty": "Aún no hay fotos ni videos",
     ]
 
     // MARK: - pt
@@ -2044,6 +2053,9 @@ enum UIStringTables {
         "booking.error.callsOff": "As chamadas estão desativadas",
         "booking.error.joinFailed": "Não foi possível iniciar a chamada",
         "booking.error.openLink": "Não foi possível abrir o link",
+        "modal.leaveChat.descriptionNamed": "Tem a certeza de que quer sair de {name}?",
+        "modal.chatProfile.media": "Multimédia",
+        "modal.chatProfile.mediaEmpty": "Ainda não há fotos nem vídeos",
     ]
 
     // MARK: - ht
@@ -2553,6 +2565,9 @@ enum UIStringTables {
         "booking.error.callsOff": "Apèl yo dezaktive",
         "booking.error.joinFailed": "Pa t kapab kòmanse apèl la",
         "booking.error.openLink": "Pa t kapab louvri lyen an",
+        "modal.leaveChat.descriptionNamed": "Èske ou sèten ou vle kite {name}?",
+        "modal.chatProfile.media": "Medya",
+        "modal.chatProfile.mediaEmpty": "Poko gen foto ni videyo",
     ]
 
     // MARK: - zh
@@ -3062,6 +3077,9 @@ enum UIStringTables {
         "booking.error.callsOff": "通话已关闭",
         "booking.error.joinFailed": "无法开始通话",
         "booking.error.openLink": "无法打开链接",
+        "modal.leaveChat.descriptionNamed": "确定要退出 {name} 吗？",
+        "modal.chatProfile.media": "媒体",
+        "modal.chatProfile.mediaEmpty": "暂无图片或视频",
     ]
 
     static let byLanguage: [String: [String: String]] = [

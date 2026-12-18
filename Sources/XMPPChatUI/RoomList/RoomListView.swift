@@ -115,24 +115,24 @@ public struct RoomListView: View {
                 )
             }
             .alert(
-                "Leave chat?",
+                UIStrings.t("modal.leaveChat.title"),
                 isPresented: Binding(
                     get: { roomPendingLeave != nil },
                     set: { if !$0 { roomPendingLeave = nil } }
                 ),
                 presenting: roomPendingLeave
             ) { room in
-                Button("Leave", role: .destructive) {
+                Button(UIStrings.t("action.leave"), role: .destructive) {
                     Task {
                         await viewModel.leaveRoom(room)
                         roomPendingLeave = nil
                     }
                 }
-                Button("Cancel", role: .cancel) {
+                Button(UIStrings.t("action.cancel"), role: .cancel) {
                     roomPendingLeave = nil
                 }
             } message: { room in
-                Text("You will leave \"\(room.title.isEmpty ? room.name : room.title)\" and stop receiving new messages from this chat.")
+                Text(UIStrings.t("modal.leaveChat.descriptionNamed", ["name": room.title.isEmpty ? room.name : room.title]))
             }
             if sideBySide {
                 ChatDetailPlaceholder()
