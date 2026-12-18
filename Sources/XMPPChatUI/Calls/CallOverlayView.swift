@@ -196,6 +196,21 @@ struct CallOverlayView: View {
                 }
             }
 
+        case .error where state.error == CallSignaling.noAnswerMessage:
+            // Nobody picked up: say so as the status, not as a failure.
+            callCard(
+                title: UIStrings.t("call.noAnswer"),
+                subtitle: incomingSubtitle,
+                roomName: state.roomName
+            ) {
+                Button("Dismiss") {
+                    CallService.shared.dismissError()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.white)
+                .foregroundColor(.black)
+            }
+
         case .error:
             callCard(
                 title: "Call failed",

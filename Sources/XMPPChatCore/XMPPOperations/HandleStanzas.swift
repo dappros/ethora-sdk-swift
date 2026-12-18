@@ -71,7 +71,8 @@ public class HandleStanzas {
             ) {
                 return
             }
-            stanzaHandlers.onMessageError(dispatchStanza, client: client)
+            // Errors carry our own payload back: settle the send, never show it as a message.
+            if stanzaHandlers.onMessageError(dispatchStanza, client: client) { return }
             stanzaHandlers.onReactionMessage(dispatchStanza)
             stanzaHandlers.onReactionHistory(dispatchStanza)
             stanzaHandlers.onDeleteMessage(dispatchStanza)
@@ -88,7 +89,8 @@ public class HandleStanzas {
             stanzaHandlers.onRoomMembershipChange(dispatchStanza)
 
         case "presence":
-            stanzaHandlers.onRoomKicked(dispatchStanza)
+            stanzaHandlers.onRoomKicked(dispatchStanza, ownUsername: client?.username ?? "")
+            stanzaHandlers.onRoomJoinRefused(dispatchStanza)
             stanzaHandlers.onPresenceInRoom(dispatchStanza)
             stanzaHandlers.onOccupantPresence(dispatchStanza, ownNick: client?.username ?? "")
 

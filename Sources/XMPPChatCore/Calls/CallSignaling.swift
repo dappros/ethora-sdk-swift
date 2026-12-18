@@ -37,6 +37,21 @@ public struct IncomingCallToken: Equatable, Sendable {
     public let attrCallerName: String
     /// Caller xmppUsername from the `caller` attribute (system account only).
     public let callerXmppUsername: String?
+    /// `stanza-id` timestamp (epoch ms) the freshness check accepted.
+    public var issuedAtMs: Int64? = nil
+    /// Server ring deadline from `expiresAt` (system account only).
+    public var ringExpiresAtMs: Int64? = nil
+
+    /// Last moment the callee may still answer (web `answerUntil`): the ring window minus the
+    /// answer buffer, capped by the JWT `exp`.
+    public func answerUntil(nowMs: Int64) -> Int64 {
+        let ringEnd = ringExpiresAtMs ?? ((issuedAtMs ?? nowMs) + CallSignaling.ringTimeoutMs)
+        var until = ringEnd - CallSignaling.answerBufferMs
+        if let exp = CallSignaling.jwtExpiresAtMs(token) {
+            until = min(until, exp - CallSignaling.answerBufferMs)
+        }
+        return until
+    }
 
     public init(
         token: String,
@@ -85,6 +100,29 @@ public enum CallSignaling {
     public static let maxCallTokenAgeMs: Int64 = 5_000
     /// How long a call-invite kind hint is kept for the matching token.
     public static let kindHintTTL: TimeInterval = 60
+    /// Backend call TTL / ring window (web CALL_RING_TIMEOUT_MS).
+    public static let ringTimeoutMs: Int64 = 60_000
+    /// Answer stops being offered this long before the ring ends (time to connect).
+    public static let answerBufferMs: Int64 = 5_000
+    /// After the ring window the caller waits this long for the server's final state.
+    public static let resultDeliveryTimeoutMs: Int64 = 5_000
+    /// Caller-side error text when nobody answered (web CALL_NO_ANSWER_MESSAGE).
+    public static let noAnswerMessage = "No answer"
+
+    /// JWT `exp` in epoch ms, nil when absent.
+    public static func jwtExpiresAtMs(_ token: String) -> Int64? {
+        guard !token.isEmpty, let exp = decodeJwtPayload(token)?["exp"] as? NSNumber else { return nil }
+        let ms = Int64(exp.doubleValue * 1000)
+        return ms > 0 ? ms : nil
+    }
+
+    /// A call-state that reports the server's missed outcome.
+    public static func isMissedCallState(_ attributes: [String: String]) -> Bool {
+        if CallModeParsing.isTrueish(attributes["missed"]) { return true }
+        return [attributes["state"] ?? attributes["event"], attributes["reason"]].contains {
+            ($0 ?? "").trimmingCharacters(in: .whitespaces).lowercased() == "missed"
+        }
+    }
 
     /// Body text the server can use to broadcast call signalling into a MUC.
     /// These must never be shown as chat messages.
@@ -151,9 +189,14 @@ public enum CallSignaling {
 
     /// True when the `stanza-id` timestamp is within `maxCallTokenAgeMs` of now.
     public static func isFreshCallToken(stanzaIdValue: String?, now: Date = Date()) -> Bool {
-        guard let createdMs = extractNumericTimestamp(stanzaIdValue) else { return false }
+        freshCallTokenTimestamp(stanzaIdValue: stanzaIdValue, now: now) != nil
+    }
+
+    /// The `stanza-id` timestamp when it is within `maxCallTokenAgeMs` of now.
+    public static func freshCallTokenTimestamp(stanzaIdValue: String?, now: Date = Date()) -> Int64? {
+        guard let createdMs = extractNumericTimestamp(stanzaIdValue) else { return nil }
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        return abs(nowMs - createdMs) <= maxCallTokenAgeMs
+        return abs(nowMs - createdMs) <= maxCallTokenAgeMs ? createdMs : nil
     }
 
     // MARK: - JWT (read only, not verified)
@@ -219,7 +262,7 @@ public enum CallSignaling {
     // MARK: - call-state
 
     public static func isTerminalState(_ state: String) -> Bool {
-        ["ended", "declined", "cancelled", "canceled", "timeout", "rejected"]
+        ["ended", "declined", "cancelled", "canceled", "timeout", "rejected", "missed"]
             .contains(state.lowercased())
     }
 
@@ -229,7 +272,10 @@ public enum CallSignaling {
         let caller = (attributes["callerXmppUsername"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !caller.isEmpty { return true }
         if let duration = attributes["durationMs"], !duration.isEmpty { return true }
-        return false
+        // A server outcome (missed / declined) on a known call is a log entry too.
+        let callId = firstAttribute(attributes, keys: ["callId", "callid"]) ?? ""
+        return !callId.isEmpty
+            && (CallModeParsing.isTrueish(attributes["missed"]) || CallModeParsing.isTrueish(attributes["declined"]))
     }
 
     /// Call-log metadata from a call-state `<data>`, or nil if it is not a log.
@@ -239,12 +285,18 @@ public enum CallSignaling {
         let duration = Int64(attributes["durationMs"] ?? "") ?? 0
         let kind: CallKind = (attributes["kind"] ?? "").lowercased() == "audio" ? .audio : .video
         let caller = firstAttribute(attributes, keys: ["callerXmppUsername"]).map(localPart(of:))
-        return CallLogMeta(
+        var meta = CallLogMeta(
             callId: callId,
             durationMs: duration,
             kind: kind,
             callerXmppUsername: caller
         )
+        if CallModeParsing.isTrueish(attributes["declined"]) {
+            meta.outcome = .declined
+        } else if CallModeParsing.isTrueish(attributes["missed"]) {
+            meta.outcome = .missed
+        }
+        return meta
     }
 
     // MARK: - Parsing
@@ -271,14 +323,15 @@ public enum CallSignaling {
             switch dataType(of: data) {
             case "call-state":
                 let attributes = data.attributes
-                // A callee's decline in a GROUP call never ends it for the rest.
+                let missed = isMissedCallState(attributes)
+                // A callee's decline in a GROUP call never ends it for the rest (unless missed).
                 if (attributes["state"] ?? "").lowercased() == "declined",
-                   CallModeParsing.isTrueish(attributes["group"]) {
-                    return (swallow: true, event: nil)
+                   CallModeParsing.isTrueish(attributes["group"]), !missed {
+                    return (swallow: !hasCallLogData(attributes), event: nil)
                 }
                 let fromRoom = localPart(of: String((outer.attributes["from"] ?? "").split(separator: "/").first ?? ""))
                 let event = CallSignalEvent.state(
-                    state: (attributes["state"] ?? attributes["event"] ?? "").lowercased(),
+                    state: missed ? "missed" : (attributes["state"] ?? attributes["event"] ?? "").lowercased(),
                     callId: firstAttribute(attributes, keys: ["callId", "callid"]),
                     room: firstAttribute(attributes, keys: ["room"]) ?? (fromRoom.isEmpty ? nil : fromRoom),
                     callLog: callLogMeta(fromAttributes: attributes)
@@ -289,14 +342,15 @@ public enum CallSignaling {
                 // Server relay of a callee's decline. In a group call one member
                 // declining must not end the call for everybody (and this SDK
                 // has no group calls), so only 1:1 treats it as terminal.
-                if CallModeParsing.isTrueish(data.attributes["group"]) {
+                let missed = isMissedCallState(data.attributes)
+                if CallModeParsing.isTrueish(data.attributes["group"]), !missed {
                     return (swallow: true, event: nil)
                 }
                 var attributes = data.attributes
                 attributes["state"] = "declined"
                 let fromRoom = localPart(of: String((outer.attributes["from"] ?? "").split(separator: "/").first ?? ""))
                 let event = CallSignalEvent.state(
-                    state: "declined",
+                    state: missed ? "missed" : "declined",
                     callId: firstAttribute(attributes, keys: ["callId", "callid"]),
                     room: firstAttribute(attributes, keys: ["room"]) ?? (fromRoom.isEmpty ? nil : fromRoom),
                     callLog: nil
@@ -322,7 +376,7 @@ public enum CallSignaling {
                 // decide who the ring screen names, so they are honoured only
                 // from the app's system account.
                 let hasSteering = attrs.livekitUrl != nil || attrs.iceServers != nil
-                    || !attrs.callerName.isEmpty || attrs.caller != nil
+                    || !attrs.callerName.isEmpty || attrs.caller != nil || attrs.expiresAt != nil
                 if hasSteering, !CallModeParsing.isSystemAccountSender(
                     inner.attributes["from"] ?? outer.attributes["from"],
                     expectedDomain: expectedDomain
@@ -331,6 +385,7 @@ public enum CallSignaling {
                     attrs.iceServers = nil
                     attrs.callerName = ""
                     attrs.caller = nil
+                    attrs.expiresAt = nil
                 }
 
                 // Freshness is checked here, at arrival, like the web handler.
@@ -340,13 +395,12 @@ public enum CallSignaling {
                 // LiveKit) and needs the callId instead.
                 let hasCredentials = isP2P ? attrs.callId != nil : !attrs.token.isEmpty
                 guard hasCredentials, !attrs.room.isEmpty,
-                      isFreshCallToken(stanzaIdValue: stanzaIdValue, now: now) else {
+                      let issuedAt = freshCallTokenTimestamp(stanzaIdValue: stanzaIdValue, now: now) else {
                     return (swallow: true, event: nil)
                 }
 
                 let payload = isP2P ? nil : decodeJwtPayload(attrs.token)
-                let event = CallSignalEvent.token(
-                    IncomingCallToken(
+                var incoming = IncomingCallToken(
                         token: attrs.token,
                         room: attrs.room,
                         stanzaKind: attrs.kind ?? .video,
@@ -360,8 +414,9 @@ public enum CallSignaling {
                         attrCallerName: attrs.callerName,
                         callerXmppUsername: attrs.caller
                     )
-                )
-                return (swallow: true, event: event)
+                incoming.issuedAtMs = issuedAt
+                incoming.ringExpiresAtMs = attrs.expiresAt
+                return (swallow: true, event: .token(incoming))
 
             default:
                 // Unknown call-* signalling: swallow so it never reaches chat.

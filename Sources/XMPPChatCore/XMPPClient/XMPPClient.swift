@@ -1016,6 +1016,8 @@ extension XMPPClient: XMPPStreamDelegate {
     /// it. If the probe times out, the caller (`SessionRecoveryManager`)
     /// forces a hard reconnect rather than relying on `status == .online`.
     public func pingProbe(timeout: TimeInterval = 2.0) async -> Bool {
+        // Sends still waiting for their echo: the server is busy, not gone. Do not probe (RN D3).
+        if await OutboundSendTracker.shared.hasSendsAwaitingEcho() { return status == .online }
         guard status == .online,
               let stream = xmppStream,
               stream.checkConnected() else {
@@ -1396,17 +1398,12 @@ extension XMPPClient: XMPPStreamDelegate {
         // React `stanzaHandlers.ts:562` — drop the room from RoomStore and
         // post a notification so any RoomListViewModel that already mirrors
         // the room into its own array can pop the row immediately.
-        handlers.onRoomKicked = { [weak self] (roomJID: String) in
-            guard let self = self, !roomJID.isEmpty else { return }
+        handlers.onRoomKicked = { (roomJID: String) in
+            guard !roomJID.isEmpty else { return }
             print("🗑️ XMPPClient: Room destroyed/kicked — \(roomJID)")
             Task { @MainActor in
-                RoomStore.shared.deleteRoom(jid: roomJID)
+                RoomRemoval.removeRoom(jid: roomJID)
             }
-            NotificationCenter.default.post(
-                name: NSNotification.Name("XMPPRoomDeleted"),
-                object: self,
-                userInfo: ["roomJID": roomJID]
-            )
         }
 
         // Typing indicator. Every typer is kept (not just the last one) and

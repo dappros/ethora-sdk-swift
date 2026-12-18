@@ -50,12 +50,7 @@ extension ChatRoomViewModel {
 
     /// Reports the whole room.
     func reportRoom(category: String, text: String?) async throws {
-        guard !chatName.isEmpty else { return }
-        _ = try await RoomsAPI.postReportRoom(
-            chatName: chatName,
-            category: category,
-            text: (text ?? "").isEmpty ? nil : text
-        )
+        await ChatRoomActions.reportRoom(jid: room.jid, category: category, details: text)
     }
 
     /// Leaves the room (presence, REST self removal, local hide), like the list swipe.

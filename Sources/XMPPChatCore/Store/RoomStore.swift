@@ -230,10 +230,10 @@ public class RoomStore: ObservableObject {
         }
 
         // Call-log rows merge per callId. The local entry and the server copy
-        // collapse into one, and the longer duration wins.
+        // collapse into one: an explicit outcome wins, else the longer duration.
         if let meta = message.callLog, !meta.callId.isEmpty,
            let index = room.messages.firstIndex(where: { $0.callLog?.callId == meta.callId }) {
-            guard (room.messages[index].callLog?.durationMs ?? 0) < meta.durationMs else { return }
+            guard meta.shouldReplace(room.messages[index].callLog) else { return }
             room.messages[index] = message
             rooms[roomJID] = room
             saveToCache()

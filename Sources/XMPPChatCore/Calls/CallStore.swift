@@ -15,9 +15,10 @@ import Combine
 public final class CallStore: ObservableObject {
     public static let shared = CallStore()
 
-    /// Seconds an outgoing call may ring before it is given up
-    /// (web OUTGOING_CALL_TIMEOUT_MS).
-    public static let defaultOutgoingCallTimeout: TimeInterval = 30
+    /// Seconds an outgoing call may ring when the server sent no deadline
+    /// (web CALL_RING_TIMEOUT_MS). "No answer" shows 5 s later, once the
+    /// server had time to publish the missed outcome.
+    public static let defaultOutgoingCallTimeout: TimeInterval = Double(CallSignaling.ringTimeoutMs) / 1000
 
     public struct State: Equatable {
         public var phase: CallPhase = .idle
@@ -49,6 +50,10 @@ public final class CallStore: ObservableObject {
         public var startedAt: Date?
         /// When the call connected. Used for the local call-log duration.
         public var connectedAt: Date?
+        /// Server ring deadline for the outgoing call (create response or trusted call-token).
+        public var ringExpiresAt: Date?
+        /// Incoming: last moment Answer is offered (DPP-890).
+        public var answerUntil: Date?
 
         public init() {}
     }
@@ -57,10 +62,20 @@ public final class CallStore: ObservableObject {
 
     private let outgoingCallTimeout: TimeInterval
     private var timeoutTask: Task<Void, Never>?
+    /// Keys (`callId` or `room:<bare>`) of calls already accepted, declined or ended, kept 2 min
+    /// so a replayed token or push never rings them again.
+    private var handledCalls: [String: Date] = [:]
+    public static let handledCallsTTL: TimeInterval = 120
     private var kindHints: [String: (kind: CallKind, expiresAt: Date)] = [:]
 
-    init(outgoingCallTimeout: TimeInterval = CallStore.defaultOutgoingCallTimeout) {
+    private let resultDeliveryDelay: TimeInterval
+
+    init(
+        outgoingCallTimeout: TimeInterval = CallStore.defaultOutgoingCallTimeout,
+        resultDeliveryDelay: TimeInterval = Double(CallSignaling.resultDeliveryTimeoutMs) / 1000
+    ) {
         self.outgoingCallTimeout = outgoingCallTimeout
+        self.resultDeliveryDelay = resultDeliveryDelay
     }
 
     /// True while a call is ringing, connecting or active.
@@ -88,9 +103,10 @@ public final class CallStore: ObservableObject {
         next.peerXmppUsername = peerXmppUsername
         next.startedAt = startedAt
         state = next
-        scheduleOutgoingTimeout(startedAt: startedAt)
+        scheduleOutgoingTimeout(startedAt: startedAt, ringEndsAt: startedAt.addingTimeInterval(outgoingCallTimeout))
     }
 
+    @discardableResult
     public func setIncomingCallToken(
         roomJid: String,
         roomName: String?,
@@ -104,10 +120,29 @@ public final class CallStore: ObservableObject {
         iceServers: [IceServerConfig]? = nil,
         callerName: String? = nil,
         callerXmppUsername: String? = nil,
-        isGroup: Bool = false
-    ) {
+        isGroup: Bool = false,
+        answerUntil: Date? = nil,
+        now: Date = Date()
+    ) -> Bool {
+        var deadline = answerUntil ?? now.addingTimeInterval(Double(CallSignaling.ringTimeoutMs - CallSignaling.answerBufferMs) / 1000)
+        if let exp = CallSignaling.jwtExpiresAtMs(token) {
+            deadline = min(deadline, Date(timeIntervalSince1970: Double(exp - CallSignaling.answerBufferMs) / 1000))
+        }
+        if Self.shouldIgnoreIncomingToken(state, roomJid: roomJid, callId: callId) {
+            // A duplicate may carry a server deadline the first delivery lacked.
+            if state.phase == .ringingIncoming, let current = state.callId, !current.isEmpty, current == callId {
+                state.answerUntil = min(state.answerUntil ?? deadline, deadline)
+                scheduleRingTimeout()
+            }
+            return false
+        }
+        if deadline <= now { return false }
+        if isHandled(callId: callId, roomBareName: roomBareName ?? CallSignaling.localPart(of: roomJid), now: now) {
+            return false
+        }
         cancelTimeout()
         var next = State()
+        next.answerUntil = deadline
         next.isGroup = isGroup
         next.callerXmppUsername = callerXmppUsername
         next.mode = mode
@@ -123,20 +158,61 @@ public final class CallStore: ObservableObject {
         next.callId = callId
         next.peerXmppUsername = peerXmppUsername
         next.token = token
-        next.startedAt = Date()
+        next.startedAt = now
         state = next
+        scheduleRingTimeout()
         if mode == .p2p {
             // The ring screen is up: let the server (and so the caller) know.
             CallsAPI.fireAndForget { await CallsAPI.reportCallState(.ringing, callId: callId) }
         }
+        return true
+    }
+
+    /// Web `shouldIgnoreIncomingToken`: a token rings only when nothing is going on, or when it
+    /// replaces a ring for a DIFFERENT call. Anything else is a late or duplicate delivery.
+    static func shouldIgnoreIncomingToken(_ state: State, roomJid: String, callId: String?) -> Bool {
+        if state.phase == .idle || state.phase == .error { return false }
+        guard state.phase == .ringingIncoming, state.direction == .incoming else { return true }
+        let next = (callId ?? "").isEmpty ? nil : callId
+        let current = (state.callId ?? "").isEmpty ? nil : state.callId
+        if next != nil || current != nil { return next == current }
+        return (state.roomJid ?? "") == roomJid
+    }
+
+    // MARK: - Handled calls
+
+    private func handledKeys(callId: String?, roomBareName: String?) -> [String] {
+        var keys: [String] = []
+        if let callId, !callId.isEmpty { keys.append(callId) }
+        if let room = roomBareName, !room.isEmpty { keys.append("room:\(room)") }
+        return keys
+    }
+
+    /// Remembers the current call as handled (accepted, declined, cancelled or rung out).
+    public func markHandled(callId: String?, roomBareName: String?, now: Date = Date()) {
+        // The callId is the precise key; the room key only stands in when there is no id.
+        let key = handledKeys(callId: callId, roomBareName: roomBareName).first
+        if let key { handledCalls[key] = now }
+    }
+
+    func isHandled(callId: String?, roomBareName: String?, now: Date = Date()) -> Bool {
+        handledCalls = handledCalls.filter { now.timeIntervalSince($0.value) < Self.handledCallsTTL }
+        guard let key = handledKeys(callId: callId, roomBareName: roomBareName).first else { return false }
+        return handledCalls[key] != nil
     }
 
     /// Attaches the token to the outgoing call. Ignored unless an outgoing call
     /// for the same room is waiting (web setOutgoingCallToken).
-    public func setOutgoingCallToken(roomJid: String, token: String, callId: String?, livekitUrl: String? = nil) {
+    public func setOutgoingCallToken(
+        roomJid: String,
+        token: String,
+        callId: String?,
+        livekitUrl: String? = nil,
+        ringExpiresAt: Date? = nil
+    ) {
         guard state.direction == .outgoing else { return }
         if let current = state.roomJid, current != roomJid { return }
-        cancelTimeout()
+        if let ringExpiresAt { state.ringExpiresAt = ringExpiresAt }
         state.phase = .connecting
         state.roomJid = roomJid
         state.token = token
@@ -155,9 +231,14 @@ public final class CallStore: ObservableObject {
         mode: CallMode,
         livekitUrl: String?,
         iceServers: [IceServerConfig]?,
-        group: Bool? = nil
+        group: Bool? = nil,
+        ringExpiresAt: Date? = nil
     ) {
         guard state.direction == .outgoing, state.startedAt == startedAt else { return }
+        if state.phase != .error, let ringExpiresAt {
+            state.ringExpiresAt = ringExpiresAt
+            if let startedAt { scheduleOutgoingTimeout(startedAt: startedAt, ringEndsAt: ringExpiresAt) }
+        }
         // The LiveKit call-token can overtake the HTTP response, so a livekit
         // route may still be applied once the phase moved on to `connecting`.
         // A p2p route only makes sense while still dialling.
@@ -177,8 +258,11 @@ public final class CallStore: ObservableObject {
         state.phase = .connecting
     }
 
-    public func acceptIncomingCall() {
-        guard state.direction == .incoming else { return }
+    public func acceptIncomingCall(now: Date = Date()) {
+        guard state.direction == .incoming, state.phase == .ringingIncoming else { return }
+        if let answerUntil = state.answerUntil, now >= answerUntil { return }
+        cancelTimeout()
+        markHandled(callId: state.callId, roomBareName: state.roomBareName, now: now)
         state.phase = .connecting
         state.error = nil
         state.startedAt = state.startedAt ?? Date()
@@ -207,6 +291,9 @@ public final class CallStore: ObservableObject {
     /// Clears the call. Used for call end, decline and dismissing an error.
     public func resetCall() {
         cancelTimeout()
+        if state.phase != .idle, state.direction == .incoming || !(state.callId ?? "").isEmpty {
+            markHandled(callId: state.callId, roomBareName: state.roomBareName)
+        }
         state = State()
     }
 
@@ -248,6 +335,7 @@ public final class CallStore: ObservableObject {
 
         // One member declining a group call must not end it for everybody.
         if state.isGroup, rawState == "declined" { return }
+        let isMissed = rawState == "missed"
 
         let roomAttr = room ?? ""
         let roomMatches = !roomAttr.isEmpty && (
@@ -271,7 +359,17 @@ public final class CallStore: ObservableObject {
         // A server call-log with no explicit state means the session concluded.
         let isServerCallLog = rawState.isEmpty && isCallLog
 
-        if (callIdMatches || (roomMatches && !callIdConflicts)) && (isTerminal || isServerCallLog) {
+        // A new outgoing call has no id until create resolves; a terminal event then may
+        // belong to the previous call in the same room.
+        let awaitingOutgoingCallId = state.direction == .outgoing
+            && state.phase == .requesting
+            && (state.callId ?? "").isEmpty
+        if (callIdMatches || (roomMatches && !callIdConflicts && !awaitingOutgoingCallId))
+            && (isTerminal || isServerCallLog) {
+            if isMissed, state.direction == .outgoing {
+                setCallError(CallSignaling.noAnswerMessage)
+                return
+            }
             resetCall()
         }
     }
@@ -336,6 +434,14 @@ public final class CallStore: ObservableObject {
         // carry it on the token). Consumed only after the gates above pass.
         let kind = consumeKindHint([token.room, token.callId]) ?? token.stanzaKind
         let callId = token.callId ?? token.jwtCallId
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let answerUntilMs = token.answerUntil(nowMs: nowMs)
+        let answerUntil = Date(timeIntervalSince1970: Double(answerUntilMs) / 1000)
+        // A p2p token for a call already handled or past its window is a replay: drop it before
+        // the busy / glare logic can decline or cancel anything on its behalf.
+        if token.mode == .p2p, answerUntilMs <= nowMs || isHandled(callId: callId, roomBareName: token.room) {
+            return
+        }
         // A group has no single peer; a "<a>-<b>" name there is a coincidence.
         let peer = token.group ? nil : (CallSignaling.derivePeerXmppUsername(
             bareRoomName: token.room,
@@ -389,7 +495,8 @@ public final class CallStore: ObservableObject {
                     peerXmppUsername: peer,
                     mode: .p2p,
                     iceServers: token.iceServers,
-                    callerName: callerName
+                    callerName: callerName,
+                    answerUntil: answerUntil
                 )
                 return
             }
@@ -405,13 +512,11 @@ public final class CallStore: ObservableObject {
                 roomJid: roomJid,
                 token: token.token,
                 callId: callId,
-                livekitUrl: token.livekitUrl
+                livekitUrl: token.livekitUrl,
+                ringExpiresAt: token.ringExpiresAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
             )
             return
         }
-
-        // Do not replace a call that is already in progress (web would overwrite it).
-        guard state.phase == .idle || state.phase == .error else { return }
 
         setIncomingCallToken(
             roomJid: roomJid,
@@ -426,7 +531,8 @@ public final class CallStore: ObservableObject {
             iceServers: token.iceServers,
             callerName: callerName,
             callerXmppUsername: token.callerXmppUsername,
-            isGroup: token.group
+            isGroup: token.group,
+            answerUntil: answerUntil
         )
     }
 
@@ -446,7 +552,6 @@ public final class CallStore: ObservableObject {
         guard let bare = push.roomBareName, !bare.isEmpty else { return false }
         if push.mode == .livekit, (push.token ?? "").isEmpty { return false }
         if push.mode == .p2p, (push.callId ?? "").isEmpty { return false }
-        guard state.phase == .idle || state.phase == .error else { return false }
 
         let resolvedRoom = resolveRoom(byStanzaRoom: bare)
         let conference = ClientRegistry.shared.getGlobalXMPPClient()?.conference ?? ""
@@ -457,7 +562,7 @@ public final class CallStore: ObservableObject {
         let name = CallModeParsing.sanitizeCallName(push.callerName)
         let peer = push.isGroup ? nil : (push.callerXmppUsername
             ?? CallSignaling.derivePeerXmppUsername(bareRoomName: bare, selfXmppUsername: selfXmppUsername))
-        setIncomingCallToken(
+        return setIncomingCallToken(
             roomJid: roomJid,
             roomName: push.isGroup
                 ? (CallModeParsing.sanitizeCallName(resolvedRoom?.name).isEmpty
@@ -472,9 +577,9 @@ public final class CallStore: ObservableObject {
             mode: push.mode,
             callerName: name.isEmpty ? nil : name,
             callerXmppUsername: push.callerXmppUsername,
-            isGroup: push.isGroup
+            isGroup: push.isGroup,
+            answerUntil: Date(timeIntervalSince1970: Double(push.answerDeadlineMs) / 1000)
         )
-        return true
     }
 
     // MARK: - Lookups
@@ -509,16 +614,41 @@ public final class CallStore: ObservableObject {
         return nil
     }
 
-    // MARK: - Outgoing timeout
+    // MARK: - Ring timers (DPP-890)
 
-    private func scheduleOutgoingTimeout(startedAt: Date) {
+    /// Caller: "No answer" at `ringEndsAt + 5 s` (time for the server's missed outcome), unless
+    /// the call moved on or the server deadline moved later.
+    private func scheduleOutgoingTimeout(startedAt: Date, ringEndsAt: Date) {
         cancelTimeout()
-        let seconds = outgoingCallTimeout
+        let resultDeadline = ringEndsAt.addingTimeInterval(resultDeliveryDelay)
+        let seconds = max(0, resultDeadline.timeIntervalSinceNow)
         timeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
-            guard self.state.phase == .requesting, self.state.startedAt == startedAt else { return }
-            self.setCallError("No answer - call timed out")
+            guard self.state.phase == .requesting, self.state.direction == .outgoing,
+                  self.state.startedAt == startedAt else { return }
+            if let expires = self.state.ringExpiresAt,
+               Date() < expires.addingTimeInterval(self.resultDeliveryDelay) {
+                return
+            }
+            self.setCallError(CallSignaling.noAnswerMessage)
+        }
+    }
+
+    /// Callee: stops ringing at `answerUntil` (no signal to the caller; the server reports it).
+    private func scheduleRingTimeout() {
+        cancelTimeout()
+        guard let answerUntil = state.answerUntil else { return }
+        let callId = state.callId
+        let startedAt = state.startedAt
+        let seconds = max(0, answerUntil.timeIntervalSinceNow)
+        timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            guard self.state.phase == .ringingIncoming, self.state.callId == callId,
+                  self.state.startedAt == startedAt,
+                  let until = self.state.answerUntil, until <= Date() else { return }
+            self.resetCall()
         }
     }
 

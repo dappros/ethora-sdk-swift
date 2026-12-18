@@ -24,6 +24,20 @@ public struct CallPush: Equatable, Sendable {
     public var roomRef: String?
     public var callerName: String?
     public var callerXmppUsername: String?
+    /// Server ring deadline (epoch ms), when sent.
+    public var expiresAtMs: Int64? = nil
+    /// Server answer deadline (epoch ms), when sent.
+    public var answerUntilMs: Int64? = nil
+    /// When the push was parsed (epoch ms); the fallback ring window starts here.
+    public var receivedAtMs: Int64 = 0
+
+    /// Last moment the push may still be answered: `min(answerUntil, min(expiresAt, jwt exp) - 5 s)`,
+    /// with a 60 s window from receipt when the server sent no deadline.
+    public var answerDeadlineMs: Int64 {
+        var expires = expiresAtMs ?? (receivedAtMs + CallSignaling.ringTimeoutMs)
+        if let exp = CallSignaling.jwtExpiresAtMs(token ?? "") { expires = min(expires, exp) }
+        return min(answerUntilMs ?? .max, expires - CallSignaling.answerBufferMs)
+    }
 
     private static func pick(_ data: [AnyHashable: Any], _ keys: [String]) -> String {
         for key in keys {
@@ -49,7 +63,7 @@ public struct CallPush: Equatable, Sendable {
         return !callId.isEmpty && hasCallField
     }
 
-    public static func parse(_ data: [AnyHashable: Any]) -> CallPush {
+    public static func parse(_ data: [AnyHashable: Any], now: Date = Date()) -> CallPush {
         let roomRef = pick(data, ["callRoom", "room", "roomJid", "jid", "chatId"])
         let bare = roomRef.split(separator: "@", omittingEmptySubsequences: false).first.map(String.init) ?? roomRef
         let kindRaw = pick(data, ["callKind", "kind"]).lowercased()
@@ -59,17 +73,23 @@ public struct CallPush: Equatable, Sendable {
         let callerLocal = caller.split(separator: "@", omittingEmptySubsequences: false).first.map(String.init) ?? ""
         let name = pick(data, ["callerName", "callerDisplayName", "senderName", "title"])
         let groupText = pick(data, ["group", "isGroup"]).lowercased()
-        let mode: CallMode = pick(data, ["mode"]).lowercased() == "p2p" ? .p2p : .livekit
-        return CallPush(
+        let isGroup = groupText == "true" || groupText == "1"
+        let mode: CallMode = !isGroup && pick(data, ["mode"]).lowercased() == "p2p" ? .p2p : .livekit
+        var push = CallPush(
             callId: callId.isEmpty ? nil : callId,
             token: token.isEmpty ? nil : token,
-            kind: kindRaw == "audio" ? .audio : .video,
+            // Server default: anything but an explicit video is an audio call.
+            kind: kindRaw == "video" ? .video : .audio,
             mode: mode,
-            isGroup: groupText == "true" || groupText == "1",
+            isGroup: isGroup,
             roomBareName: bare.isEmpty ? nil : bare,
             roomRef: roomRef.isEmpty ? nil : roomRef,
             callerName: name.isEmpty ? nil : name,
             callerXmppUsername: callerLocal.isEmpty ? nil : callerLocal
         )
+        push.expiresAtMs = CallModeParsing.positiveEpochMs(data["expiresAt"])
+        push.answerUntilMs = CallModeParsing.positiveEpochMs(data["answerUntil"])
+        push.receivedAtMs = Int64(now.timeIntervalSince1970 * 1000)
+        return push
     }
 }

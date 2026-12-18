@@ -126,6 +126,8 @@ public final class P2PCallController: ObservableObject {
     public struct Events {
         /// The offer/answer exchange completed: media is now negotiating.
         public var onNegotiated: () -> Void = {}
+        /// Caller only: the first answer arrived (before negotiation completes). Stops the ringback.
+        public var onAnswerReceived: () -> Void = {}
         /// Media is flowing for the first time.
         public var onConnected: () -> Void = {}
         /// The peer ended the call (hang up, decline, their own failure).
@@ -190,7 +192,14 @@ public final class P2PCallController: ObservableObject {
     private var lastOffer: String?
 
     private static let connectTimeout: TimeInterval = 25
-    private static let offerResend: [TimeInterval] = [4, 10]
+    /// Every 4 s through the whole ring window (4..56 s), so a callee that reconnects late in the
+    /// ring still gets an offer (signals are not stored). Web `offerResendMs`.
+    static let offerResend: [TimeInterval] = {
+        let step: Int64 = 4_000
+        let count = Int((CallSignaling.ringTimeoutMs + step - 1) / step) - 1
+        return (1...count).map { TimeInterval(Int64($0) * step) / 1000 }
+    }()
+    private var answerReceived = false
 
     public init(params: Params, events: Events) {
         self.params = params
@@ -782,6 +791,10 @@ public final class P2PCallController: ObservableObject {
             case let .applyOffer(sdp, initial, rollback):
                 try await applyOffer(sdp: sdp, initial: initial, rollback: rollback)
             case let .applyAnswer(sdp):
+                if !answerReceived {
+                    answerReceived = true
+                    events.onAnswerReceived()
+                }
                 try await setRemote(LKRTCSessionDescription(type: .answer, sdp: sdp))
                 try await runCommands(negotiator.markRemoteApplied())
                 onNegotiated()

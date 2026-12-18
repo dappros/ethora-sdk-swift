@@ -108,15 +108,7 @@ public struct RoomListView: View {
                 ReportModal(
                     type: .room,
                     onReport: { reason, details in
-                        let chatName = (room.jid.components(separatedBy: "/").first ?? room.jid)
-                            .components(separatedBy: "@").first ?? ""
-                        Task {
-                            _ = try? await RoomsAPI.postReportRoom(
-                                chatName: chatName,
-                                category: reason,
-                                text: details.isEmpty ? nil : details
-                            )
-                        }
+                        Task { await ChatRoomActions.reportRoom(jid: room.jid, category: reason, details: details) }
                     },
                     onClose: { roomPendingReport = nil }
                 )
@@ -145,6 +137,7 @@ public struct RoomListView: View {
                 ChatDetailPlaceholder()
             }
         }
+        .overlay(ToastContainer(manager: .shared).allowsHitTesting(false))
     }
 
     /// Side-by-side uses the columns style: the list stays on the left and the

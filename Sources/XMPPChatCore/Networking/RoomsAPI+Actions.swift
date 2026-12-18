@@ -19,14 +19,11 @@ extension RoomsAPI {
         didRefresh: Bool = false
     ) async throws -> Bool {
         let resolvedBaseURL = try await AppConfig.resolveBaseURL(baseURL)
-        let url = resolvedBaseURL.appendingPathComponent("chats/reports/\(chatName)")
-
-        struct ReportRoomBody: Codable {
-            let category: String
-            let text: String?
+        guard let report = buildReportRoomBody(roomJid: chatName, category: category, details: text) else {
+            throw RoomsAPIError.decodeError("Unknown report category or room")
         }
-
-        let body = ReportRoomBody(category: category, text: text)
+        let url = resolvedBaseURL.appendingPathComponent("chats/reports/\(report.chatName)")
+        let body = report.body
 
         return try await performRequest(
             url: url,
@@ -217,16 +214,54 @@ extension RoomsAPI {
 
 // MARK: - Report room category list
 
+/// A report category as the reader sees it (`labelKey`) and as the backend accepts it (`apiCategory`).
+/// Web `helpers/reportRoom.ts`.
+public struct ReportCategory: Equatable, Sendable {
+    public let id: String
+    public let labelKey: String
+    /// Lowercase value the server validates ("violance" is the server's spelling).
+    public let apiCategory: String
+    /// English name, used in `text` (the report e-mail is not localized).
+    public let name: String
+}
+
+public struct ReportRoomBody: Codable, Equatable {
+    public let category: String
+    public let text: String
+}
+
 extension RoomsAPI {
-    /// Categories offered by the web report form. The `id` is the value sent
-    /// as `category` (an API contract), so it stays English whatever the UI language.
-    public static let reportCategories: [String] = [
-        "Spam",
-        "Violence",
-        "Child Abuse",
-        "Pornography",
-        "Personal Details",
-        "Illegal Drugs",
-        "Other",
+    public static let reportCategoryOptions: [ReportCategory] = [
+        ReportCategory(id: "spam", labelKey: "report.category.spam", apiCategory: "spam", name: "Spam"),
+        ReportCategory(id: "violence", labelKey: "report.category.violence", apiCategory: "violance", name: "Violence"),
+        ReportCategory(id: "childAbuse", labelKey: "report.category.childAbuse", apiCategory: "other", name: "Child Abuse"),
+        ReportCategory(id: "pornography", labelKey: "report.category.pornography", apiCategory: "pornography", name: "Pornography"),
+        ReportCategory(id: "personalDetails", labelKey: "report.category.personalDetails", apiCategory: "personal details", name: "Personal Details"),
+        ReportCategory(id: "illegalDrugs", labelKey: "report.category.illegalDrugs", apiCategory: "illegal drugs", name: "Illegal Drugs"),
+        ReportCategory(id: "other", labelKey: "report.category.other", apiCategory: "other", name: "Other"),
     ]
+
+    /// English names of the categories (kept for hosts that built their own picker).
+    public static let reportCategories: [String] = reportCategoryOptions.map(\.name)
+
+    /// Category by UI id or English name (case-insensitive), so older callers passing names still work.
+    public static func findReportCategory(_ idOrName: String) -> ReportCategory? {
+        let key = idOrName.trimmingCharacters(in: .whitespaces)
+        return reportCategoryOptions.first {
+            $0.id.caseInsensitiveCompare(key) == .orderedSame || $0.name.caseInsensitiveCompare(key) == .orderedSame
+        }
+    }
+
+    /// Body the server accepts for `POST /v1/chats/reports/{chatName}`: a lowercase category and a
+    /// non-empty text. `roomJid` may be the full JID or the bare name. Nil for an unknown category or room.
+    public static func buildReportRoomBody(roomJid: String, category: String, details: String?) -> (chatName: String, body: ReportRoomBody)? {
+        let chatName = roomJid.trimmingCharacters(in: .whitespaces)
+            .components(separatedBy: "/").first?
+            .components(separatedBy: "@").first ?? ""
+        guard !chatName.isEmpty, let picked = findReportCategory(category) else { return nil }
+        let note = (details ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = picked.apiCategory == "other" && picked.id != "other" ? picked.name : ""
+        let joined = [prefix, note].filter { !$0.isEmpty }.joined(separator: ": ")
+        return (chatName, ReportRoomBody(category: picked.apiCategory, text: joined.isEmpty ? picked.name : joined))
+    }
 }

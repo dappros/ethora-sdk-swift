@@ -106,6 +106,10 @@ public final class P2PCallCoordinator: ObservableObject {
         events.onNegotiated = {
             if role == .caller, Self.isCurrent(callId) { CallStore.shared.markNegotiated() }
         }
+        // The callee answered: leave "Calling..." at once instead of waiting for negotiation.
+        events.onAnswerReceived = {
+            if role == .caller, Self.isCurrent(callId) { CallStore.shared.markNegotiated() }
+        }
         events.onConnected = {
             guard Self.isCurrent(callId) else { return }
             CallStore.shared.markConnected()

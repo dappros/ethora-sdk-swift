@@ -186,7 +186,15 @@ public final class CallKitBridge: NSObject, ObservableObject {
             completion: completion
         )
         let selfName = UserStore.shared.currentUser?.xmppUsername ?? ""
-        _ = CallStore.shared.applyPush(push, selfXmppUsername: selfName)
+        if !CallStore.shared.applyPush(push, selfXmppUsername: selfName) {
+            // Expired, already handled or not allowed here: iOS got its report, now end it so
+            // the system UI does not ring for a call nobody can answer.
+            let uuid = Self.uuid(forCallId: callId)
+            if CallStore.shared.state.callId != callId, tracked[uuid] != nil {
+                provider.reportCall(with: uuid, endedAt: Date(), reason: .unanswered)
+                forget(uuid)
+            }
+        }
         return true
     }
 

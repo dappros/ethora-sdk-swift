@@ -1,0 +1,220 @@
+//
+//  Delta2612FixesTests.swift
+//  XMPPChatCoreTests
+//
+//  Delta 2612 bug batch: report payload, forced room exit, message errors and the
+//  send watchdog, call ring timing (DPP-890) and the call push contract.
+//
+
+import XCTest
+@testable import XMPPChatCore
+
+final class Delta2612FixesTests: XCTestCase {
+
+    // MARK: - Report payload (web reportRoom.test)
+
+    func testReportBodyUsesServerCategoriesAndNonEmptyText() {
+        let abuse = RoomsAPI.buildReportRoomBody(roomJid: "abc_1@conference.test/nick", category: "childAbuse", details: " x ")
+        XCTAssertEqual(abuse?.chatName, "abc_1")
+        XCTAssertEqual(abuse?.body, ReportRoomBody(category: "other", text: "Child Abuse: x"))
+
+        XCTAssertEqual(RoomsAPI.buildReportRoomBody(roomJid: "r", category: "spam", details: "")?.body,
+                       ReportRoomBody(category: "spam", text: "Spam"))
+        XCTAssertEqual(RoomsAPI.buildReportRoomBody(roomJid: "r", category: "other", details: "abc")?.body,
+                       ReportRoomBody(category: "other", text: "abc"))
+        // Older callers pass the English name.
+        XCTAssertEqual(RoomsAPI.buildReportRoomBody(roomJid: "r", category: "Violence", details: nil)?.body.category, "violance")
+        XCTAssertNil(RoomsAPI.buildReportRoomBody(roomJid: "r", category: "Harassment", details: nil))
+        XCTAssertNil(RoomsAPI.buildReportRoomBody(roomJid: "", category: "spam", details: nil))
+    }
+
+    // MARK: - Forced exit and refused join
+
+    private func unavailable(from: String, codes: [String], affiliation: String = "none", destroy: Bool = false) -> XMPPStanza {
+        var x: [XMPPStanza] = codes.map { XMPPStanza(name: "status", attributes: ["code": $0]) }
+        x.append(XMPPStanza(name: "item", attributes: ["affiliation": affiliation, "role": "none"]))
+        if destroy { x.append(XMPPStanza(name: "destroy")) }
+        return XMPPStanza(
+            name: "presence",
+            attributes: ["from": from, "type": "unavailable"],
+            children: [
+                XMPPStanza(name: "x", attributes: ["xmlns": "jabber:x:foo"]),
+                XMPPStanza(name: "x", attributes: ["xmlns": "http://jabber.org/protocol/muc#user"], children: x),
+            ]
+        )
+    }
+
+    func testForcedExitRules() {
+        let room = "room@conference.test"
+        XCTAssertEqual(RoomRemoval.forcedExitRoom(unavailable(from: "\(room)/me", codes: ["110", "321"]), ownUsername: "me"), room)
+        // Nick equal to own username counts as own presence without 110.
+        XCTAssertEqual(RoomRemoval.forcedExitRoom(unavailable(from: "\(room)/ME", codes: ["321"]), ownUsername: "me@xmpp.test"), room)
+        // Ban: outcast without 321.
+        XCTAssertEqual(RoomRemoval.forcedExitRoom(unavailable(from: "\(room)/me", codes: ["110"], affiliation: "outcast"), ownUsername: "me"), room)
+        // Destroy is authoritative even for another nick.
+        XCTAssertEqual(RoomRemoval.forcedExitRoom(unavailable(from: "\(room)/other", codes: [], destroy: true), ownUsername: "me"), room)
+        // Another occupant leaving.
+        XCTAssertNil(RoomRemoval.forcedExitRoom(unavailable(from: "\(room)/other", codes: ["321"]), ownUsername: "me"))
+        // Own plain leave without an affiliation change.
+        XCTAssertNil(RoomRemoval.forcedExitRoom(unavailable(from: "\(room)/me", codes: ["110"], affiliation: "member"), ownUsername: "me"))
+    }
+
+    func testJoinRefusedNeedsForbidden() {
+        let forbidden = XMPPStanza(name: "presence", attributes: ["from": "r@conference.test/me", "type": "error"], children: [
+            XMPPStanza(name: "error", attributes: ["type": "auth"], children: [
+                XMPPStanza(name: "forbidden", attributes: ["xmlns": "urn:ietf:params:xml:ns:xmpp-stanzas"]),
+            ]),
+        ])
+        XCTAssertEqual(RoomRemoval.joinRefusedRoom(forbidden), "r@conference.test")
+        let other = XMPPStanza(name: "presence", attributes: ["from": "r@conference.test/me", "type": "error"], children: [
+            XMPPStanza(name: "error", children: [XMPPStanza(name: "conflict")]),
+        ])
+        XCTAssertNil(RoomRemoval.joinRefusedRoom(other))
+    }
+
+    // MARK: - Message errors and the send watchdog
+
+    private func messageError(_ condition: String, text: String? = nil, extra: [XMPPStanza] = []) -> XMPPStanza {
+        var children = [XMPPStanza(name: condition, attributes: ["xmlns": "urn:ietf:params:xml:ns:xmpp-stanzas"])]
+        if let text { children.append(XMPPStanza(name: "text", attributes: ["xmlns": "urn:ietf:params:xml:ns:xmpp-stanzas"], text: text)) }
+        children += extra
+        return XMPPStanza(
+            name: "message",
+            attributes: ["type": "error", "id": "send-text-message-1", "from": "room@conference.test"],
+            children: [XMPPStanza(name: "error", attributes: ["type": "cancel"], children: children)]
+        )
+    }
+
+    func testDedupConflictIsDelivered() {
+        let info = MessageErrorInfo.parse(messageError("conflict", text: "Duplicate message: already received"))
+        XCTAssertEqual(info?.id, "send-text-message-1")
+        XCTAssertEqual(info?.roomJID, "room@conference.test")
+        XCTAssertEqual(info?.isDuplicateConflict, true)
+    }
+
+    func testOtherErrorsRejectWithCondition() {
+        let info = MessageErrorInfo.parse(messageError("forbidden", text: "nope"))
+        XCTAssertEqual(info?.isDuplicateConflict, false)
+        XCTAssertEqual(info?.rejectionReason, "Server rejected the message: forbidden (nope)")
+        let suspended = MessageErrorInfo.parse(messageError("not-acceptable", extra: [
+            XMPPStanza(name: "suspended", attributes: ["xmlns": "urn:ethora:moderation"]),
+        ]))
+        XCTAssertEqual(suspended?.peerSuspended, true)
+    }
+
+    func testWatchdogDecisions() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        func at(_ s: TimeInterval) -> Date { t0.addingTimeInterval(s) }
+        XCTAssertEqual(OutboundSendTracker.decide(sentAt: t0, lastAttemptAt: t0, extended: false, online: true, now: at(5)), .wait)
+        XCTAssertEqual(OutboundSendTracker.decide(sentAt: t0, lastAttemptAt: t0, extended: false, online: true, now: at(10)), .resend)
+        XCTAssertEqual(OutboundSendTracker.decide(sentAt: t0, lastAttemptAt: t0, extended: false, online: false, now: at(10)), .extend)
+        XCTAssertEqual(OutboundSendTracker.decide(sentAt: t0, lastAttemptAt: at(10), extended: true, online: false, now: at(20)),
+                       .fail("Send failed: no live connection"))
+        XCTAssertEqual(OutboundSendTracker.decide(sentAt: t0, lastAttemptAt: at(50), extended: false, online: true, now: at(60)),
+                       .fail("Send timed out: no answer to resends"))
+    }
+
+    @MainActor
+    func testAwaitingEchoExpiresAfterSixtySeconds() {
+        let tracker = OutboundSendTracker()
+        let t0 = Date()
+        tracker.markAwaitingEcho("a", at: t0)
+        XCTAssertTrue(tracker.hasSendsAwaitingEcho(now: t0.addingTimeInterval(30)))
+        XCTAssertFalse(tracker.hasSendsAwaitingEcho(now: t0.addingTimeInterval(61)))
+    }
+
+    // MARK: - Call timing (DPP-890)
+
+    func testAnswerUntilUsesServerDeadlineOrIssueTime() {
+        var token = IncomingCallToken(token: "", room: "r", stanzaKind: .audio, callId: "c", callerName: "", jwtCallId: nil)
+        token.issuedAtMs = 1_000_000
+        XCTAssertEqual(token.answerUntil(nowMs: 1_000_500), 1_000_000 + 60_000 - 5_000)
+        token.ringExpiresAtMs = 1_030_000
+        XCTAssertEqual(token.answerUntil(nowMs: 1_000_500), 1_025_000)
+    }
+
+    func testMissedCallStateEndsAsMissedAndIsALogEntry() {
+        let attrs = ["type": "call-state", "callId": "c-1", "missed": "true", "group": "true", "state": "declined"]
+        XCTAssertTrue(CallSignaling.isMissedCallState(attrs))
+        XCTAssertTrue(CallSignaling.hasCallLogData(attrs))
+        XCTAssertEqual(CallSignaling.callLogMeta(fromAttributes: attrs)?.outcome, .missed)
+        let stanza = XMPPStanza(name: "message", attributes: ["from": "room@conference.test"], children: [
+            XMPPStanza(name: "data", attributes: attrs),
+        ])
+        guard case let .state(state, _, _, _)? = CallSignaling.parseIncoming(inner: stanza, outer: stanza)?.event else {
+            return XCTFail("missed group call-state must not be dropped")
+        }
+        XCTAssertEqual(state, "missed")
+        XCTAssertTrue(CallSignaling.isTerminalState("missed"))
+    }
+
+    func testCallLogOutcomeMergeAndLabel() {
+        var declined = CallLogMeta(callId: "c", durationMs: 0, kind: .audio, callerXmppUsername: "bob")
+        declined.outcome = .declined
+        let local = CallLogMeta(callId: "c", durationMs: 0, kind: .audio, callerXmppUsername: "alice")
+        XCTAssertTrue(declined.shouldReplace(local))
+        XCTAssertFalse(local.shouldReplace(declined))
+        XCTAssertEqual(CallLogFormatter.label(for: declined, selfXmppUsername: "alice"), "Declined")
+        XCTAssertFalse(declined.isMissed)
+    }
+
+    @MainActor
+    func testIncomingTokenGuard() {
+        var ringing = CallStore.State()
+        ringing.phase = .ringingIncoming
+        ringing.direction = .incoming
+        ringing.callId = "c-1"
+        ringing.roomJid = "r@c"
+        XCTAssertTrue(CallStore.shouldIgnoreIncomingToken(ringing, roomJid: "r@c", callId: "c-1"))
+        XCTAssertFalse(CallStore.shouldIgnoreIncomingToken(ringing, roomJid: "r@c", callId: "c-2"))
+        var inCall = ringing
+        inCall.phase = .inCall
+        XCTAssertTrue(CallStore.shouldIgnoreIncomingToken(inCall, roomJid: "x@c", callId: "c-9"))
+        XCTAssertFalse(CallStore.shouldIgnoreIncomingToken(CallStore.State(), roomJid: "r@c", callId: "c-1"))
+    }
+
+    @MainActor
+    func testExpiredIncomingTokenDoesNotRingAndAcceptNeedsTime() {
+        let store = CallStore()
+        let now = Date()
+        XCTAssertFalse(store.setIncomingCallToken(
+            roomJid: "r@c", roomName: "Bob", roomBareName: "r", token: "", kind: .audio,
+            callId: "c-1", peerXmppUsername: "bob", answerUntil: now.addingTimeInterval(-1), now: now
+        ))
+        XCTAssertEqual(store.state.phase, .idle)
+
+        XCTAssertTrue(store.setIncomingCallToken(
+            roomJid: "r@c", roomName: "Bob", roomBareName: "r", token: "", kind: .audio,
+            callId: "c-2", peerXmppUsername: "bob", answerUntil: now.addingTimeInterval(30), now: now
+        ))
+        store.acceptIncomingCall(now: now.addingTimeInterval(31))
+        XCTAssertEqual(store.state.phase, .ringingIncoming)
+        store.acceptIncomingCall(now: now.addingTimeInterval(1))
+        XCTAssertEqual(store.state.phase, .connecting)
+
+        // The accepted call is remembered: a replayed token never rings again.
+        store.resetCall()
+        XCTAssertFalse(store.setIncomingCallToken(
+            roomJid: "r@c", roomName: "Bob", roomBareName: "r", token: "", kind: .audio,
+            callId: "c-2", peerXmppUsername: "bob", answerUntil: Date().addingTimeInterval(30)
+        ))
+    }
+
+    // MARK: - Call push
+
+    func testCallPushDefaultsToAudioAndKeepsTheEarliestDeadline() {
+        let now = Date(timeIntervalSince1970: 2_000)
+        let push = CallPush.parse(["type": "call", "callId": "c", "room": "r", "expiresAt": "2030000", "answerUntil": "2020000"], now: now)
+        XCTAssertEqual(push.kind, .audio)
+        XCTAssertEqual(push.answerDeadlineMs, 2_020_000)
+        let bare = CallPush.parse(["type": "call", "callId": "c", "room": "r", "kind": "video"], now: now)
+        XCTAssertEqual(bare.kind, .video)
+        XCTAssertEqual(bare.answerDeadlineMs, 2_000_000 + 60_000 - 5_000)
+        XCTAssertEqual(CallPush.parse(["type": "call", "mode": "p2p", "group": "true"]).mode, .livekit)
+    }
+
+    func testCreateResponseCarriesExpiresAt() throws {
+        let result = try CallModeParsing.parseCallCreateResponse(["mode": "livekit", "expiresAt": 1_700_000_060_000], fallbackKind: .audio)
+        XCTAssertEqual(result.expiresAt, 1_700_000_060_000)
+    }
+}

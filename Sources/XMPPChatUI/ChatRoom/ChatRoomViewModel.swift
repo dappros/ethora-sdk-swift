@@ -70,18 +70,9 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
     /// without touching the actor-isolated `room` property.
     private let ownedRoomJID: String
 
-    /// Web marks an unacknowledged text send as failed after 12 s
-    /// (SEND_FAILURE_TIMEOUT_MS). Stamped via `Message.pendingSince`, so the
-    /// rule survives app backgrounding / kill: see `markStalePendingsFailed`.
-    private static let textFailedThresholdSeconds: TimeInterval = 12
-
-    /// Media keeps the longer window: an upload followed by a send takes longer
-    /// than a text round trip.
+    /// Media keeps an age rule: an upload followed by a send takes longer than a text round trip.
+    /// Text sends follow the resend watchdog (`OutboundSendTracker`).
     private static let mediaFailedThresholdSeconds: TimeInterval = 30
-
-    private static func failedThreshold(for message: Message) -> TimeInterval {
-        message.isMediafile == "true" ? mediaFailedThresholdSeconds : textFailedThresholdSeconds
-    }
 
     /// How often the failed-state tick runs while the chat room is on screen.
     /// A check over a few hundred messages is cheap, and 1 s keeps a 12 s
@@ -143,6 +134,14 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             self,
             selector: #selector(handleComposingNotification(_:)),
             name: NSNotification.Name("XMPPComposingChanged"),
+            object: nil
+        )
+
+        // Message errors: a dedup <conflict/> confirms delivery, anything else fails the send.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMessageErrorNotification(_:)),
+            name: NSNotification.Name("XMPPMessageError"),
             object: nil
         )
 
@@ -268,6 +267,12 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         guard !stuck.isEmpty else { return }
         print("[ChatRoomVM] flushing \(stuck.count) stuck pending message(s) after reconnect")
         for message in stuck {
+            // A tracked text send goes out again with the SAME id: the server dedups it.
+            if let tracked = trackedSends[message.xmppId ?? message.id] {
+                trackedSends[message.xmppId ?? message.id]?.lastAttemptAt = now
+                tracked.resend()
+                continue
+            }
             // Same shape as `retryFailedMessage`: drop the stuck copy from
             // the local list/cache, then send a fresh message with the same
             // body. If the original later sneaks through (queued WebSocket
@@ -1175,17 +1180,22 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         // Generate the same ID that will be sent to server
         // This matches the logic in SendTextMessage.swift: "send-text-message-\(timestamp)"
         let messageId = "send-text-message-\(Int64(Date().timeIntervalSince1970 * 1000))"
-        
-        client.operations.sendTextMessage(
-            roomJID: room.jid,
-            firstName: firstName,
-            lastName: lastName,
-            photo: photo,
-            walletAddress: walletAddress,
-            userMessage: text,
-            customId: messageId,
-            translateSource: LanguagePreferences.shared.outgoingTranslateSource
-        )
+        let roomJID = room.jid
+        let translateSource = LanguagePreferences.shared.outgoingTranslateSource
+        let send: () -> Void = { [client] in
+            client.operations.sendTextMessage(
+                roomJID: roomJID,
+                firstName: firstName,
+                lastName: lastName,
+                photo: photo,
+                walletAddress: walletAddress,
+                userMessage: text,
+                customId: messageId,
+                translateSource: translateSource
+            )
+        }
+        trackTextSend(id: messageId, send: send)
+        send()
         
         // Add message optimistically to UI (will be confirmed when received from server)
         // Use the SAME ID that was sent to server, so server can match it via xmppId
@@ -1236,22 +1246,30 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         let walletAddress = user?.walletAddress ?? ""
         let photo = user?.profileImage ?? ""
         let mainMessage = ThreadReference.mainMessageJSON(for: parent)
-
-        client.operations.sendTextMessage(
-            roomJID: room.jid,
-            firstName: firstName,
-            lastName: lastName,
-            photo: photo,
-            walletAddress: walletAddress,
-            userMessage: text,
-            isReply: true,
-            showInChannel: alsoSendToMain,
-            mainMessage: mainMessage,
-            translateSource: LanguagePreferences.shared.outgoingTranslateSource
-        )
+        // The stanza id doubles as the optimistic id, so the echo (and a dedup conflict) matches it.
+        let replyId = "send-reply-message-\(Int64(Date().timeIntervalSince1970 * 1000))"
+        let roomJID = room.jid
+        let translateSource = LanguagePreferences.shared.outgoingTranslateSource
+        let send: () -> Void = { [client] in
+            client.operations.sendTextMessage(
+                roomJID: roomJID,
+                firstName: firstName,
+                lastName: lastName,
+                photo: photo,
+                walletAddress: walletAddress,
+                userMessage: text,
+                isReply: true,
+                showInChannel: alsoSendToMain,
+                mainMessage: mainMessage,
+                customId: replyId,
+                translateSource: translateSource
+            )
+        }
+        trackTextSend(id: replyId, send: send)
+        send()
 
         let optimisticReply = Message(
-            id: "pending-reply-\(Int64(Date().timeIntervalSince1970 * 1000))",
+            id: replyId,
             user: User(
                 id: currentUserId,
                 name: "\(firstName) \(lastName)",
@@ -1268,7 +1286,8 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             timestamp: Int64(Date().timeIntervalSince1970 * 1000),
             showInChannel: alsoSendToMain ? "true" : "false",
             isReply: true,
-            mainMessage: mainMessage
+            mainMessage: mainMessage,
+            xmppId: replyId
         )
 
         messages.append(optimisticReply)
@@ -1318,7 +1337,7 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         // Call-log rows merge per callId (local entry and server copy), keeping the longer duration.
         if let meta = message.callLog, !meta.callId.isEmpty,
            let index = messages.firstIndex(where: { $0.callLog?.callId == meta.callId }) {
-            if (messages[index].callLog?.durationMs ?? 0) < meta.durationMs {
+            if meta.shouldReplace(messages[index].callLog) {
                 messages[index] = message
             }
             return
@@ -1345,6 +1364,7 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             //   { ...message, pending: false }
             // );
             let existingMessage = messages[existingIndex]
+            settleTrackedSend(existingMessage)
 
             // If we already applied an edit to this message locally, the
             // incoming `body` is almost certainly a stale pre-edit copy
@@ -2336,10 +2356,63 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         }
     }
 
-    /// Walk `messages`, flag any pending entry whose `pendingSince` is older
-    /// than the failure threshold. Re-entrant — only mutates messages that
-    /// transition this tick, so the publisher doesn't churn when nothing
-    /// changes.
+    // MARK: - Send watchdog (RN D2) and message errors (web D1)
+
+    private struct TrackedSend {
+        var lastAttemptAt: Date
+        var extended = false
+        let resend: () -> Void
+    }
+    private var trackedSends: [String: TrackedSend] = [:]
+
+    private func trackTextSend(id: String, send: @escaping () -> Void) {
+        trackedSends[id] = TrackedSend(lastAttemptAt: Date(), resend: send)
+        OutboundSendTracker.shared.markAwaitingEcho(id)
+    }
+
+    /// Echo or dedup conflict: the server has it.
+    private func settleTrackedSend(_ message: Message) {
+        for key in [message.id, message.xmppId].compactMap({ $0 }) {
+            trackedSends[key] = nil
+            OutboundSendTracker.shared.clear(key)
+        }
+    }
+
+    private func failSend(at index: Int, reason: String) {
+        let message = messages[index]
+        settleTrackedSend(message)
+        messages[index].pending = false
+        messages[index].failed = true
+        print("[ChatRoomVM] send failed id=\(message.id): \(reason)")
+    }
+
+    @objc private func handleMessageErrorNotification(_ notification: Notification) {
+        guard let info = notification.userInfo?["info"] as? MessageErrorInfo else { return }
+        Task { @MainActor [weak self] in
+            self?.applyMessageError(info)
+        }
+    }
+
+    private func applyMessageError(_ info: MessageErrorInfo) {
+        let bareRoom = room.jid.components(separatedBy: "/").first ?? room.jid
+        guard info.roomJID.isEmpty || info.roomJID.caseInsensitiveCompare(bareRoom) == .orderedSame else { return }
+        guard let index = messages.firstIndex(where: { $0.id == info.id || $0.xmppId == info.id }) else { return }
+        if info.isDuplicateConflict {
+            // Server dedup dropped a resent copy: the first one is stored, so it is delivered.
+            settleTrackedSend(messages[index])
+            messages[index].pending = false
+            messages[index].failed = false
+        } else {
+            guard messages[index].failed != true else { return }
+            failSend(at: index, reason: info.rejectionReason)
+        }
+        room.messages = messages
+        MessageCache.shared.saveMessages(messages, forRoomJID: room.jid)
+    }
+
+    /// One tick of the send watchdog. Text: resend the same stanza (same id) every 10 s while
+    /// online, fail after 60 s or on a second offline window. Media keeps its 30 s age rule.
+    /// A pending text with no resend action (a previous launch) only fails at 60 s.
     private func markStalePendingsFailed() {
         let now = Date()
         var didChange = false
@@ -2349,10 +2422,44 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             // Fall back to message `date` if `pendingSince` is missing
             // (older cached messages without the new field).
             let since = m.pendingSince ?? m.date
-            if now.timeIntervalSince(since) > Self.failedThreshold(for: m) {
-                messages[index].pending = false
-                messages[index].failed = true
+            if m.isMediafile == "true" {
+                if now.timeIntervalSince(since) > Self.mediaFailedThresholdSeconds {
+                    failSend(at: index, reason: "media send timed out")
+                    didChange = true
+                }
+                continue
+            }
+            let key = m.xmppId ?? m.id
+            guard var tracked = trackedSends[key] else {
+                if now.timeIntervalSince(since) >= OutboundSendTracker.awaitingEchoMaxAge {
+                    failSend(at: index, reason: "no echo")
+                    didChange = true
+                }
+                continue
+            }
+            switch OutboundSendTracker.decide(
+                sentAt: since,
+                lastAttemptAt: tracked.lastAttemptAt,
+                extended: tracked.extended,
+                online: client.isFullyConnected(),
+                now: now
+            ) {
+            case .wait:
+                continue
+            case .extend:
+                tracked.extended = true
+                tracked.lastAttemptAt = now
+                trackedSends[key] = tracked
+            case .resend:
+                tracked.lastAttemptAt = now
+                trackedSends[key] = tracked
+                tracked.resend()
+            case .fail(let reason):
+                failSend(at: index, reason: reason)
                 didChange = true
+                if now.timeIntervalSince(since) >= OutboundSendTracker.awaitingEchoMaxAge {
+                    Task { [client] in await client.forceReconnect() }
+                }
             }
         }
         if didChange {

@@ -43,6 +43,13 @@ public struct CallLogMeta: Codable, Equatable, Sendable {
     public var kind: CallKind
     /// Localpart of the user who started the call, when known.
     public var callerXmppUsername: String?
+    /// Server outcome (`missed` / `declined` flag on the call-state), nil when not sent.
+    public var outcome: CallOutcome?
+
+    public enum CallOutcome: String, Codable, Equatable, Sendable {
+        case missed
+        case declined
+    }
 
     public init(
         callId: String,
@@ -56,8 +63,15 @@ public struct CallLogMeta: Codable, Equatable, Sendable {
         self.callerXmppUsername = callerXmppUsername
     }
 
-    /// Missed or unanswered calls have no duration.
-    public var isMissed: Bool { durationMs == 0 }
+    /// Missed or unanswered: the server said so, or (without an outcome) no duration.
+    public var isMissed: Bool { outcome == .missed || (outcome == nil && durationMs == 0) }
+
+    /// Merge rule for two log entries of one call: an explicit outcome wins, else the longer duration.
+    public func shouldReplace(_ existing: CallLogMeta?) -> Bool {
+        guard let existing else { return true }
+        if (outcome != nil) != (existing.outcome != nil) { return outcome != nil }
+        return existing.durationMs < durationMs
+    }
 
     /// The viewer started the call when the caller localpart matches theirs.
     public func isOutgoing(selfXmppUsername: String) -> Bool {
@@ -84,7 +98,8 @@ public enum CallLogFormatter {
     /// Viewer-facing label, e.g. "Outgoing call · 12 sec", "No answer".
     public static func label(for meta: CallLogMeta, selfXmppUsername: String) -> String {
         let outgoing = meta.isOutgoing(selfXmppUsername: selfXmppUsername)
-        if meta.durationMs > 0 {
+        if meta.outcome == .declined { return "Declined" }
+        if !meta.isMissed {
             let direction = outgoing ? "Outgoing" : "Incoming"
             return "\(direction) call · \(formatDuration(ms: meta.durationMs))"
         }
@@ -95,8 +110,7 @@ public enum CallLogFormatter {
     /// messages with an empty body, and previews read it. The row itself is
     /// drawn from `CallLogMeta`, not from this text.
     public static func fallbackBody(for meta: CallLogMeta) -> String {
-        meta.durationMs > 0
-            ? "Call · \(formatDuration(ms: meta.durationMs))"
-            : "Missed call"
+        if meta.outcome == .declined { return "Declined" }
+        return meta.isMissed ? "Missed call" : "Call · \(formatDuration(ms: meta.durationMs))"
     }
 }

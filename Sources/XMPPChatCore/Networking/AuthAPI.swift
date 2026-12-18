@@ -493,7 +493,8 @@ public struct AuthAPI {
 
     /// Whether an upload error means "this route is not served here" (so the legacy route is tried).
     /// Mirrors `canFallBackToLegacyUpload` in web auth.api.ts: a 401 belongs to the refresh path, a 413
-    /// fails the same way on either route, and transport-level failures say nothing about the route.
+    /// fails the same way on either route, a 422 is a content refusal (sensitive media) the legacy route
+    /// would bypass, and transport-level failures say nothing about the route.
     static func shouldFallBackToLegacyUpload(_ error: Error) -> Bool {
         if let urlError = error as? URLError {
             switch urlError.code {
@@ -504,7 +505,7 @@ public struct AuthAPI {
             }
         }
         if case AuthAPIError.httpError(let status, _) = error {
-            return status != 401 && status != 413
+            return status != 401 && status != 413 && status != 422
         }
         return true
     }

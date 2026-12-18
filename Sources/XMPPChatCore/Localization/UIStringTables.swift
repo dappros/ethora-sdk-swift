@@ -388,6 +388,9 @@ enum UIStringTables {
         "validation.invalidEmail": "Invalid email format",
         "validation.passwordTooShort": "Password must be at least 6 characters long",
         "validation.wrongCredentials": "You entered wrong data. Try again",
+        "toast.reportSent": "Report sent. Thank you.",
+        "toast.reportFailed": "Could not send the report. Please try again.",
+        "call.declined": "Declined",
     ]
 
     // MARK: - fr
@@ -768,6 +771,9 @@ enum UIStringTables {
         "validation.invalidEmail": "Format d'e-mail invalide",
         "validation.passwordTooShort": "Le mot de passe doit comporter au moins 6 caractères",
         "validation.wrongCredentials": "Données incorrectes. Réessayez",
+        "toast.reportSent": "Signalement envoyé. Merci.",
+        "toast.reportFailed": "Impossible d'envoyer le signalement. Veuillez réessayer.",
+        "call.declined": "Refusé",
     ]
 
     // MARK: - es
@@ -1148,6 +1154,9 @@ enum UIStringTables {
         "validation.invalidEmail": "Formato de correo inválido",
         "validation.passwordTooShort": "La contraseña debe tener al menos 6 caracteres",
         "validation.wrongCredentials": "Datos incorrectos. Inténtalo de nuevo",
+        "toast.reportSent": "Reporte enviado. Gracias.",
+        "toast.reportFailed": "No se pudo enviar el reporte. Inténtalo de nuevo.",
+        "call.declined": "Rechazada",
     ]
 
     // MARK: - pt
@@ -1528,6 +1537,9 @@ enum UIStringTables {
         "validation.invalidEmail": "Formato de email inválido",
         "validation.passwordTooShort": "A palavra-passe deve ter pelo menos 6 caracteres",
         "validation.wrongCredentials": "Dados incorretos. Tente novamente",
+        "toast.reportSent": "Denúncia enviada. Obrigado.",
+        "toast.reportFailed": "Não foi possível enviar a denúncia. Tente novamente.",
+        "call.declined": "Recusada",
     ]
 
     // MARK: - ht
@@ -1908,6 +1920,9 @@ enum UIStringTables {
         "validation.invalidEmail": "Fòma imèl la pa valab",
         "validation.passwordTooShort": "Modpas la dwe gen omwen 6 karaktè",
         "validation.wrongCredentials": "Ou antre move enfòmasyon. Eseye ankò",
+        "toast.reportSent": "Rapò a voye. Mèsi.",
+        "toast.reportFailed": "Nou pa t kapab voye rapò a. Tanpri eseye ankò.",
+        "call.declined": "Refize",
     ]
 
     // MARK: - zh
@@ -2288,6 +2303,9 @@ enum UIStringTables {
         "validation.invalidEmail": "邮箱格式无效",
         "validation.passwordTooShort": "密码至少需要 6 个字符",
         "validation.wrongCredentials": "您输入的信息有误。请重试",
+        "toast.reportSent": "举报已发送，谢谢。",
+        "toast.reportFailed": "无法发送举报，请重试。",
+        "call.declined": "已拒接",
     ]
 
     static let byLanguage: [String: [String: String]] = [
