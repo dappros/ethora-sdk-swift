@@ -19,6 +19,18 @@ public class HandleStanzas {
     /// Main entry point for handling stanzas
     /// Matches TypeScript: handleStanza(stanza: Element, xmppWs: XmppClient)
     public func handleStanza(_ stanza: XMPPStanza) {
+        // Host hook: every inbound <message/>, raw, before any routing. Its errors never stop routing.
+        if stanza.name == "message" {
+            let event = XmppMessageEvent(
+                stanza: stanza.toXML(),
+                from: stanza.attributes["from"],
+                to: stanza.attributes["to"],
+                id: stanza.attributes["id"],
+                type: stanza.attributes["type"]
+            )
+            Task { @MainActor in ConfigStore.shared.config.eventHandlers?.onXmppEvent?(event) }
+        }
+
         // Server push pointers (urn:ethora:events:1), also when wrapped by MUC-sub.
         // Claimed whether trusted or not, so the stanza goes no further.
         if let carrier = EthoraEvents.carrier(in: stanza) {

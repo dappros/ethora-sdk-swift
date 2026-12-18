@@ -37,7 +37,21 @@ public class ConfigStore: ObservableObject {
     /// Update configuration
     public func updateConfig(_ newConfig: ChatConfig) {
         self.config = newConfig
+        configDidChange()
+    }
+
+    /// Re-applies the server appearance over the host config (it wins for the keys it holds),
+    /// and follows `remoteAppearance` changes. Connection, rooms and messages are untouched.
+    private func configDidChange() {
+        reapplyRemoteRecord()
+        RemoteAppearance.shared.start(config.remoteAppearance, configBaseUrl: config.baseUrl)
         saveConfig()
+    }
+
+    /// Lays the latest remote appearance record over the current config.
+    public func reapplyRemoteRecord() {
+        guard let record = RemoteAppearance.shared.record, !record.isEmpty else { return }
+        config = LiveConfig.apply(record, to: config)
     }
     
     /// Merge configuration with existing
@@ -265,8 +279,14 @@ public class ConfigStore: ObservableObject {
         if let e2ee = partialConfig.e2ee {
             config.e2ee = e2ee
         }
+        if let remoteAppearance = partialConfig.remoteAppearance {
+            config.remoteAppearance = remoteAppearance
+        }
+        if let uploads = partialConfig.uploads {
+            config.uploads = uploads
+        }
         
-        saveConfig()
+        configDidChange()
     }
     
     /// Save configuration to UserDefaults

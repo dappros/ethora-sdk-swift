@@ -18,6 +18,9 @@ public struct ChatWrapperView: View {
     @StateObject private var viewModel: ChatWrapperViewModel
     
     private let config: ChatConfig
+    /// Live config: visual keys (theme, fonts, switches) apply without a reconnect.
+    @ObservedObject private var configStore = ConfigStore.shared
+    @ObservedObject private var remoteAppearance = RemoteAppearance.shared
     private let initialRoomJID: String?
     private let onUnreadCountChanged: ((Int) -> Void)?
     
@@ -153,7 +156,15 @@ public struct ChatWrapperView: View {
             let count = rooms.values.reduce(0) { $0 + $1.unreadMessages }
             onUnreadCountChanged?(count)
         }
-        .chatTheme(config)
+        .overlay {
+            // First paint waits for the server look (remoteAppearance.initialWaitMs).
+            if remoteAppearance.holdingFirstPaint {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemBackground))
+            }
+        }
+        .chatTheme(configStore.config)
         // Incoming and active calls are shown from any chat screen (web XmppProvider overlay).
         .callOverlay(config: config.videoCalls)
     }

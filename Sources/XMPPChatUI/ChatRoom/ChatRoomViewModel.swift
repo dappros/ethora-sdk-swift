@@ -1841,9 +1841,19 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         // Generate unique message ID
         let messageId = "send-media-message-\(stamp)"
         // Web keeps the caption text as typed; it only drops a caption that is blank.
-        let captionText: String? = caption?.contains(where: { !$0.isWhitespace }) == true ? caption : nil
+        let typedCaption: String? = caption?.contains(where: { !$0.isWhitespace }) == true ? caption : nil
+        // captionMode `separate` (default): the caption follows as a text message once the media
+        // send settles, whatever the outcome. `inline`: it rides on the media message.
+        let separateCaption = (config ?? ConfigStore.shared.config).attachments?.sendsCaptionSeparately ?? true
+        let captionText: String? = separateCaption ? nil : typedCaption
+        let sendCaptionAfter: () -> Void = { [weak self] in
+            guard separateCaption, let text = typedCaption else { return }
+            self?.sendMessage(text)
+        }
 
         Task {
+            // The caption goes once the media send settled, whatever the outcome.
+            defer { sendCaptionAfter() }
             do {
                 guard let token = UserStore.shared.token else {
                     print("❌ ChatRoomViewModel.sendMediaFiles: No authentication token")

@@ -116,6 +116,26 @@ public enum EthoraEvents {
         }
     }
 
+    /// `chat-component-config-updated`: trusted from the usual server account OR the bare own
+    /// domain itself (pinned senders must list the domain); appId and version must be well formed.
+    public static func configUpdate(carrier: XMPPStanza, ownDomain: String, pinned: [String]?) -> ChatComponentConfigUpdate? {
+        guard let event = carrier.getChild("ethora-event", xmlns: xmlns),
+              event.attributes["type"] == "chat-component-config-updated" else { return nil }
+        let from = (carrier.attributes["from"] ?? "").trimmingCharacters(in: .whitespaces)
+        let own = ownDomain.trimmingCharacters(in: .whitespaces).lowercased()
+        let fromDomain = !from.contains("@") && !from.contains("/") && !own.isEmpty && from.lowercased() == own
+        let trusted: Bool
+        if fromDomain {
+            trusted = (pinned ?? []).isEmpty || (pinned ?? []).contains { $0.trimmingCharacters(in: .whitespaces).lowercased() == own }
+        } else {
+            trusted = isTrustedSender(from: from, ownDomain: ownDomain, pinned: pinned)
+        }
+        guard trusted,
+              let appId = event.attributes["appId"], LiveConfig.isValidAppId(appId),
+              let version = event.attributes["version"], LiveConfig.isValidVersion(version) else { return nil }
+        return ChatComponentConfigUpdate(appId: appId, version: version)
+    }
+
     /// Seconds to wait after the `count`-th failed re-read of a room.
     public static func backoff(forFailureCount count: Int) -> TimeInterval {
         let index = min(max(count, 1) - 1, roomBackoff.count - 1)
@@ -179,7 +199,8 @@ public enum EthoraEvents {
                 name: member.name,
                 role: member.role,
                 lastActive: member.lastActive,
-                description: member.description
+                description: member.description,
+                profileImage: user.profileImage ?? member.profileImage
             )
         }
         return changed ? next : nil
@@ -214,6 +235,13 @@ public final class EthoraEventHandler {
         let sessionAppId = config.appId
         let domain = ownDomain.isEmpty ? (config.xmppSettings?.host ?? "") : ownDomain
         let from = carrier.attributes["from"] ?? ""
+
+        if carrier.getChild("ethora-event", xmlns: EthoraEvents.xmlns)?.attributes["type"] == "chat-component-config-updated" {
+            if let update = EthoraEvents.configUpdate(carrier: carrier, ownDomain: domain, pinned: config.trustedEventSenders) {
+                RemoteAppearance.shared.handleUpdate(appId: update.appId, version: update.version)
+            }
+            return
+        }
 
         guard EthoraEvents.isTrustedSender(from: from, ownDomain: domain, pinned: config.trustedEventSenders) else {
             print("[EthoraEvent] ignored: untrusted sender \(from)")

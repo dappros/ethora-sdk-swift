@@ -17,10 +17,23 @@ public struct AttachmentsConfig: Equatable {
     /// Per-file ceiling in MB. Nil skips the client-side size check.
     public var maxFileSizeMb: Double?
 
-    public init(maxFiles: Int? = nil, maxFileSizeMb: Double? = nil) {
+    /// `separate` (default): the caption follows the media as a text message. `inline`: it rides
+    /// on the media message (`<data caption>`).
+    public var captionMode: CaptionMode?
+
+    public enum CaptionMode: String, Equatable {
+        case inline
+        case separate
+    }
+
+    public init(maxFiles: Int? = nil, maxFileSizeMb: Double? = nil, captionMode: CaptionMode? = nil) {
         self.maxFiles = maxFiles
         self.maxFileSizeMb = maxFileSizeMb
+        self.captionMode = captionMode
     }
+
+    /// Whether the caption is sent as its own text message.
+    public var sendsCaptionSeparately: Bool { captionMode != .inline }
 
     /// Effective file count limit, 1 to 10.
     public var fileLimit: Int {
@@ -159,6 +172,11 @@ public struct ChatConfig {
     // Event Handlers
     public var eventHandlers: ChatEventHandlers?
 
+    /// Server-driven appearance (`GET /v2/chat-component/config`).
+    public var remoteAppearance: RemoteAppearanceConfig?
+    /// Upload route: `auto` (secure, then legacy on a missing route), `secure` or `legacy`.
+    public var uploads: UploadsConfig?
+
     // Trust & Safety
     public var features: ChatFeaturesConfig?
     /// Always hides blocking, even with `features.userBlock`.
@@ -173,6 +191,16 @@ public struct ChatConfig {
     
     public init() {
         // Default initialization
+    }
+}
+
+/// `uploads` in the web IConfig.
+public struct UploadsConfig: Equatable {
+    public enum Endpoint: String, Equatable { case auto, secure, legacy }
+    public var endpoint: Endpoint?
+
+    public init(endpoint: Endpoint? = nil) {
+        self.endpoint = endpoint
     }
 }
 

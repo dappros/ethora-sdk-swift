@@ -452,7 +452,11 @@ public struct AuthAPI {
     ) async throws -> UploadResponse {
         let resolvedBaseURL = try await AppConfig.resolveBaseURL(baseURL)
 
-        if let chatName = chatName, !chatName.isEmpty, !secureUploadFlag.isUnavailable {
+        // uploads.endpoint: auto (secure, then legacy on a missing route), secure (no fallback),
+        // legacy (never the secure route).
+        let endpoint = await MainActor.run { ConfigStore.shared.config.uploads?.endpoint } ?? .auto
+        if endpoint != .legacy, let chatName = chatName, !chatName.isEmpty,
+           endpoint == .secure || !secureUploadFlag.isUnavailable {
             do {
                 return try await postUploadFile(
                     url: secureUploadURL(baseURL: resolvedBaseURL),
@@ -464,7 +468,7 @@ public struct AuthAPI {
                     clientEncrypted: clientEncrypted
                 )
             } catch {
-                guard shouldFallBackToLegacyUpload(error) else { throw error }
+                guard endpoint == .auto, shouldFallBackToLegacyUpload(error) else { throw error }
                 secureUploadFlag.markUnavailable()
                 print("[AuthAPI] /v2/files/secure unavailable, falling back to /v1/files/ for this session: \(error)")
             }

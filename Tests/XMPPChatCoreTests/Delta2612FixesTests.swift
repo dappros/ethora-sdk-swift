@@ -332,3 +332,59 @@ final class Delta2612TranslationTests: XCTestCase {
         XCTAssertTrue(LanguageTag.sameBase("fr-CA", "fr"))
     }
 }
+
+// MARK: - Live config, remote appearance, events (C1-C4)
+
+final class Delta2612ConfigTests: XCTestCase {
+
+    func testValidators() {
+        XCTAssertEqual(LiveConfig.validate(key: "colors.primary", value: " #0052CD ") as? String, "#0052CD")
+        XCTAssertNil(LiveConfig.validate(key: "colors.primary", value: "url(javascript:x)"))
+        XCTAssertEqual(LiveConfig.validate(key: "typography.fontSize", value: "1.5rem") as? Double, 24)
+        XCTAssertNil(LiveConfig.validate(key: "typography.fontSize", value: "200px"))
+        XCTAssertEqual(LiveConfig.validate(key: "disableHeader", value: "Yes") as? Bool, true)
+        XCTAssertNil(LiveConfig.validate(key: "customTypingIndicator.text", value: "a\u{0007}b"))
+        XCTAssertNil(LiveConfig.validate(key: "baseUrl", value: "https://evil.test"))
+    }
+
+    func testRecordParsingAndApply() {
+        let parsed = LiveConfig.parseRecord([
+            "config": ["colors.primary": "#111111", "disableMedia": true, "appId": "x", "colorScheme": "dark"],
+            "version": "bad version!",
+        ])
+        XCTAssertEqual(parsed.version, "0")
+        XCTAssertEqual(Set(parsed.record.keys), ["colors.primary", "disableMedia", "colorScheme"])
+
+        var host = ChatConfig()
+        host.colors = ChatColors(primary: "#000000", secondary: "#222222")
+        host.appId = "app"
+        let applied = LiveConfig.apply(parsed.record, to: host)
+        XCTAssertEqual(applied.colors?.primary, "#111111")
+        XCTAssertEqual(applied.colors?.secondary, "#222222")
+        XCTAssertEqual(applied.disableMedia, true)
+        XCTAssertEqual(applied.colorScheme, .dark)
+        XCTAssertEqual(applied.appId, "app")
+        XCTAssertEqual(LiveConfig.origin("https://api.chat.ethora.com/v1/"), "https://api.chat.ethora.com")
+    }
+
+    func testConfigUpdatedEventTrust() {
+        func carrier(from: String, appId: String = "app1", version: String = "v2") -> XMPPStanza {
+            XMPPStanza(name: "message", attributes: ["type": "headline", "from": from], children: [
+                XMPPStanza(name: "ethora-event", attributes: [
+                    "xmlns": "urn:ethora:events:1", "type": "chat-component-config-updated", "appId": appId, "version": version,
+                ]),
+            ])
+        }
+        XCTAssertEqual(EthoraEvents.configUpdate(carrier: carrier(from: "xmpp.test"), ownDomain: "XMPP.test", pinned: nil),
+                       ChatComponentConfigUpdate(appId: "app1", version: "v2"))
+        XCTAssertNotNil(EthoraEvents.configUpdate(carrier: carrier(from: "admin@xmpp.test"), ownDomain: "xmpp.test", pinned: nil))
+        XCTAssertNil(EthoraEvents.configUpdate(carrier: carrier(from: "other.test"), ownDomain: "xmpp.test", pinned: nil))
+        XCTAssertNil(EthoraEvents.configUpdate(carrier: carrier(from: "xmpp.test"), ownDomain: "xmpp.test", pinned: ["admin"]))
+        XCTAssertNil(EthoraEvents.configUpdate(carrier: carrier(from: "xmpp.test", appId: "bad id"), ownDomain: "xmpp.test", pinned: nil))
+    }
+
+    func testCaptionModeDefaultsToSeparate() {
+        XCTAssertTrue(AttachmentsConfig().sendsCaptionSeparately)
+        XCTAssertFalse(AttachmentsConfig(captionMode: .inline).sendsCaptionSeparately)
+    }
+}
