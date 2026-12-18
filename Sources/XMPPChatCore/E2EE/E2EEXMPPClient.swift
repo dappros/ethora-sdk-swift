@@ -15,6 +15,12 @@ private let e2eeIQPrefix = "e2ee-iq-"
 extension XMPPClient: E2EETransport {
 
     func e2eeSendIQ(_ iq: XMPPStanza) async throws -> XMPPStanza {
+        try await sendIQ(iq, timeout: 15)
+    }
+
+    /// Sends an IQ and waits for its reply. A `type="error"` reply throws an error whose
+    /// `iqErrorCondition` is the stanza-error condition; no reply within `timeout` is "timeout".
+    public func sendIQ(_ iq: XMPPStanza, timeout: TimeInterval) async throws -> XMPPStanza {
         let id = "\(e2eeIQPrefix)\(UUID().uuidString.lowercased())"
         var request = iq
         request.attributes["id"] = id
@@ -27,7 +33,7 @@ extension XMPPClient: E2EETransport {
             e2eeIQLock.unlock()
             stream.send(request)
             // A reply that never comes must not leave the engine waiting forever.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 15) { [weak self] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
                 self?.e2eeFinishIQ(id, result: .failure(E2EEIQError(condition: "timeout")))
             }
         }
@@ -64,4 +70,9 @@ extension XMPPClient: E2EETransport {
         guard let error = iq.child("error") else { return nil }
         return error.children.first(where: { $0.name != "text" })?.name
     }
+}
+
+/// The stanza-error condition of a failed `sendIQ` ("timeout", "not-connected", "item-not-found", ...).
+public func iqErrorCondition(_ error: Error) -> String? {
+    (error as? E2EEIQError)?.condition
 }

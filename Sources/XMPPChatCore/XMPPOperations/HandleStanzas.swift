@@ -19,12 +19,32 @@ public class HandleStanzas {
     /// Main entry point for handling stanzas
     /// Matches TypeScript: handleStanza(stanza: Element, xmppWs: XmppClient)
     public func handleStanza(_ stanza: XMPPStanza) {
+        // Host hook: every inbound <message/>, raw, before any routing. Its errors never stop routing.
+        if stanza.name == "message" {
+            let event = XmppMessageEvent(
+                stanza: stanza.toXML(),
+                from: stanza.attributes["from"],
+                to: stanza.attributes["to"],
+                id: stanza.attributes["id"],
+                type: stanza.attributes["type"]
+            )
+            Task { @MainActor in ConfigStore.shared.config.eventHandlers?.onXmppEvent?(event) }
+        }
+
         // Server push pointers (urn:ethora:events:1), also when wrapped by MUC-sub.
         // Claimed whether trusted or not, so the stanza goes no further.
         if let carrier = EthoraEvents.carrier(in: stanza) {
             let ownDomain = EthoraEvents.domain(ofJID: client?.xmppStream?.jid ?? "")
             Task { @MainActor in
                 EthoraEventHandler.shared.handle(carrier: carrier, ownDomain: ownDomain)
+            }
+            return
+        }
+
+        // Async translation result (mod_translate). Consumed whether usable or not.
+        if let update = AsyncTranslation.parseUpdate(stanza) {
+            if let update {
+                Task { @MainActor in AsyncTranslation.applyUpdate(update) }
             }
             return
         }
@@ -61,6 +81,11 @@ public class HandleStanzas {
 
         switch dispatchStanza.name {
         case "message":
+            // Moderation notices change stored messages; they are never messages themselves.
+            if let notice = Moderation.notice(in: dispatchStanza) {
+                Task { @MainActor in Moderation.applyNotice(notice) }
+                return
+            }
             // Call signalling (call-token, call-invite, call-state) never reaches
             // the chat handlers. Call-log rows pass through.
             if CallStanzaRouter.handle(
@@ -71,7 +96,8 @@ public class HandleStanzas {
             ) {
                 return
             }
-            stanzaHandlers.onMessageError(dispatchStanza, client: client)
+            // Errors carry our own payload back: settle the send, never show it as a message.
+            if stanzaHandlers.onMessageError(dispatchStanza, client: client) { return }
             stanzaHandlers.onReactionMessage(dispatchStanza)
             stanzaHandlers.onReactionHistory(dispatchStanza)
             stanzaHandlers.onDeleteMessage(dispatchStanza)
@@ -88,8 +114,9 @@ public class HandleStanzas {
             stanzaHandlers.onRoomMembershipChange(dispatchStanza)
 
         case "presence":
-            stanzaHandlers.onRoomKicked(dispatchStanza)
-            stanzaHandlers.onPresenceInRoom(dispatchStanza)
+            stanzaHandlers.onRoomKicked(dispatchStanza, ownUsername: client?.username ?? "")
+            stanzaHandlers.onRoomJoinRefused(dispatchStanza)
+            stanzaHandlers.onPresenceInRoom(dispatchStanza, ownUsername: client?.username ?? "")
             stanzaHandlers.onOccupantPresence(dispatchStanza, ownNick: client?.username ?? "")
 
         case "iq":

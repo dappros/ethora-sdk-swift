@@ -17,13 +17,28 @@ struct LanguageOption: Identifiable, Equatable {
 }
 
 enum LanguageOptions {
-    /// The host's list when it sets one (canonicalised), else the built-in offer.
-    static func choices(_ ids: [String]?) -> [LanguageOption] {
-        let canonical = (ids ?? []).compactMap { LanguageTag.canonical($0) }
-        if canonical.isEmpty {
-            return LanguageTag.defaultOptions.map { LanguageOption(id: $0.id, name: $0.name) }
-        }
-        return canonical.map { LanguageOption(id: $0, name: LanguageTag.label(for: $0)) }
+    /// Chat (translation) language choices: settings list, else `translates.languages`, else built-in.
+    @MainActor
+    static func chatChoices() -> [LanguageOption] {
+        let config = ConfigStore.shared.config
+        return LanguageTag.chatLanguageChoices(
+            settings: config.settings?.languages?.chatLanguages,
+            serverLanguages: config.translates?.languages
+        ).map(option)
+    }
+
+    /// Interface language choices: settings list, else server languages with captions, else built-in.
+    @MainActor
+    static func appChoices() -> [LanguageOption] {
+        let config = ConfigStore.shared.config
+        return LanguageTag.appLanguageChoices(
+            settings: config.settings?.languages?.appLanguages,
+            serverLanguages: config.translates?.languages
+        ).map(option)
+    }
+
+    private static func option(_ id: String) -> LanguageOption {
+        LanguageOption(id: id, name: LanguageTag.label(for: id))
     }
 }
 
@@ -34,8 +49,8 @@ struct LanguageSettingsCard: View {
     private var languages: LanguagesSettingsConfig? { configStore.config.settings?.languages }
 
     var body: some View {
-        let appOptions = LanguageOptions.choices(languages?.appLanguages)
-        let chatOptions = LanguageOptions.choices(languages?.chatLanguages)
+        let appOptions = LanguageOptions.appChoices()
+        let chatOptions = LanguageOptions.chatChoices()
 
         Section {
             languageGroup(
@@ -47,6 +62,7 @@ struct LanguageSettingsCard: View {
                 Task { _ = await preferences.chooseAppLanguage(id) }
             }
 
+            if !chatOptions.isEmpty {
             languageGroup(
                 title: UIStrings.t("settings.language.chat"),
                 hint: UIStrings.t("settings.language.chatHint"),
@@ -54,6 +70,7 @@ struct LanguageSettingsCard: View {
                 current: preferences.chatLanguage ?? preferences.uiLocale
             ) { id in
                 Task { _ = await preferences.chooseChatLanguage(id) }
+            }
             }
         } header: {
             Text(UIStrings.t("settings.language.app"))
@@ -97,7 +114,6 @@ struct LanguageSettingsCard: View {
     }
 
     private func isSame(_ id: String, _ current: String?) -> Bool {
-        guard let current = current else { return false }
-        return id.caseInsensitiveCompare(current) == .orderedSame
+        LanguageTag.sameBase(id, current)
     }
 }

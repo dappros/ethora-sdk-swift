@@ -15,7 +15,11 @@ struct CallLogRowView: View {
     var body: some View {
         let selfUsername = UserStore.shared.currentUser?.xmppUsername ?? ""
         let outgoing = callLog.isOutgoing(selfXmppUsername: selfUsername)
-        let label = CallLogFormatter.label(for: callLog, selfXmppUsername: selfUsername)
+        let label: String = {
+            if callLog.outcome == .declined { return UIStrings.t("call.declined") }
+            if callLog.isMissed { return UIStrings.t(outgoing ? "call.noAnswer" : "call.missed") }
+            return CallLogFormatter.label(for: callLog, selfXmppUsername: selfUsername)
+        }()
 
         HStack(spacing: 6) {
             Image(systemName: callLog.kind == .video ? "video.fill" : "phone.fill")

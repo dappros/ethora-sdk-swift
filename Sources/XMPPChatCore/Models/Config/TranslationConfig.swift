@@ -53,6 +53,11 @@ public struct TranslationsConfig: Codable, Equatable {
     public var onTranslate: TranslateHandler?
     /// Host predicate that decides whether a message gets a Translate action.
     public var showTranslateForMessage: ((Message) -> Bool)?
+    /// "Machine translation" notice under a translated message. Shown unless false.
+    public var showMachineTranslationNotice: Bool?
+    /// Languages the translation server offers (`result.translateLanguages` of get-config, as is).
+    /// `[]` means no translation server: the globe and the chat-language lists are hidden.
+    public var languages: [String]?
 
     public init(
         enabled: Bool,
@@ -64,8 +69,12 @@ public struct TranslationsConfig: Codable, Equatable {
         showLanguageList: Bool? = nil,
         endpoint: String? = nil,
         onTranslate: TranslateHandler? = nil,
-        showTranslateForMessage: ((Message) -> Bool)? = nil
+        showTranslateForMessage: ((Message) -> Bool)? = nil,
+        showMachineTranslationNotice: Bool? = nil,
+        languages: [String]? = nil
     ) {
+        self.showMachineTranslationNotice = showMachineTranslationNotice
+        self.languages = languages
         self.enabled = enabled
         self.translations = translations
         self.mode = mode
@@ -88,11 +97,14 @@ public struct TranslationsConfig: Codable, Equatable {
             && lhs.showLanguageSelector == rhs.showLanguageSelector
             && lhs.showLanguageList == rhs.showLanguageList
             && lhs.endpoint == rhs.endpoint
+            && lhs.showMachineTranslationNotice == rhs.showMachineTranslationNotice
+            && lhs.languages == rhs.languages
     }
 
     private enum CodingKeys: String, CodingKey {
         case enabled, translations, mode, forceType, readerLocale
         case showLanguageSelector, showLanguageList, endpoint
+        case showMachineTranslationNotice, languages
     }
 
     public init(from decoder: Decoder) throws {
@@ -105,6 +117,8 @@ public struct TranslationsConfig: Codable, Equatable {
         self.showLanguageSelector = try container.decodeIfPresent(Bool.self, forKey: .showLanguageSelector)
         self.showLanguageList = try container.decodeIfPresent(Bool.self, forKey: .showLanguageList)
         self.endpoint = try container.decodeIfPresent(String.self, forKey: .endpoint)
+        self.showMachineTranslationNotice = try container.decodeIfPresent(Bool.self, forKey: .showMachineTranslationNotice)
+        self.languages = try container.decodeIfPresent([String].self, forKey: .languages)
         self.onTranslate = nil
         self.showTranslateForMessage = nil
     }
@@ -119,5 +133,7 @@ public struct TranslationsConfig: Codable, Equatable {
         try container.encodeIfPresent(showLanguageSelector, forKey: .showLanguageSelector)
         try container.encodeIfPresent(showLanguageList, forKey: .showLanguageList)
         try container.encodeIfPresent(endpoint, forKey: .endpoint)
+        try container.encodeIfPresent(showMachineTranslationNotice, forKey: .showMachineTranslationNotice)
+        try container.encodeIfPresent(languages, forKey: .languages)
     }
 }

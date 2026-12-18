@@ -86,7 +86,12 @@ public enum ToastType {
 // MARK: - Toast Manager
 @MainActor
 public class ToastManager: ObservableObject {
+    /// Chat-wide toasts, drawn by the container the room list mounts.
+    public static let shared = ToastManager()
+
     @Published var toasts: [ToastItem] = []
+
+    public init() {}
     
     public func show(_ message: String, type: ToastType = .info, duration: TimeInterval = 3.0) {
         let toast = ToastItem(message: message, type: type, duration: duration)

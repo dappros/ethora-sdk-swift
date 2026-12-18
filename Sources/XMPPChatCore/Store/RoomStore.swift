@@ -230,17 +230,20 @@ public class RoomStore: ObservableObject {
         }
 
         // Call-log rows merge per callId. The local entry and the server copy
-        // collapse into one, and the longer duration wins.
+        // collapse into one: an explicit outcome wins, else the longer duration.
         if let meta = message.callLog, !meta.callId.isEmpty,
            let index = room.messages.firstIndex(where: { $0.callLog?.callId == meta.callId }) {
-            guard (room.messages[index].callLog?.durationMs ?? 0) < meta.durationMs else { return }
+            guard meta.shouldReplace(room.messages[index].callLog) else { return }
             room.messages[index] = message
             rooms[roomJID] = room
             saveToCache()
             return
         }
         
-        let stored = applyPendingReactions(to: message, roomJID: roomJID)
+        var stored = applyPendingReactions(to: message, roomJID: roomJID)
+        if let held = PendingTranslationBuffer.shared.take(roomJID: roomJID, ids: [stored.id, stored.xmppId]) {
+            AsyncTranslation.apply(held, to: &stored)
+        }
         room.messages.append(stored)
         room.messages.sort { ($0.timestamp ?? 0) < ($1.timestamp ?? 0) }
         
@@ -347,47 +350,57 @@ public class RoomStore: ObservableObject {
               let index = room.messages.firstIndex(where: { $0.id == messageId }) else {
             return
         }
-        
-        let originalMessage = room.messages[index]
-        
-        // Create a new message with updated values
-        let updatedMessage = Message(
-            id: originalMessage.id,
-            user: originalMessage.user,
-            date: originalMessage.date,
-            body: updates.body ?? originalMessage.body,
-            roomJid: originalMessage.roomJid,
-            key: originalMessage.key,
-            coinsInMessage: originalMessage.coinsInMessage,
-            numberOfReplies: originalMessage.numberOfReplies,
-            isSystemMessage: originalMessage.isSystemMessage,
-            isMediafile: originalMessage.isMediafile,
-            locationPreview: originalMessage.locationPreview,
-            mimetype: originalMessage.mimetype,
-            location: originalMessage.location,
-            pending: originalMessage.pending,
-            timestamp: originalMessage.timestamp,
-            showInChannel: originalMessage.showInChannel,
-            activeMessage: originalMessage.activeMessage,
-            isReply: originalMessage.isReply,
-            isDeleted: updates.isDeleted ?? originalMessage.isDeleted,
-            mainMessage: originalMessage.mainMessage,
-            reply: originalMessage.reply,
-            reaction: updates.reaction ?? originalMessage.reaction,
-            fileName: originalMessage.fileName,
-            translations: originalMessage.translations,
-            langSource: originalMessage.langSource,
-            originalName: originalMessage.originalName,
-            size: originalMessage.size,
-            xmppId: originalMessage.xmppId,
-            xmppFrom: originalMessage.xmppFrom,
-            waveForm: originalMessage.waveForm,
-            wasEdited: updates.wasEdited ?? originalMessage.wasEdited
-        )
 
-        room.messages[index] = updatedMessage
+        var updated = room.messages[index]
+        if let body = updates.body { updated.body = body }
+        if let isDeleted = updates.isDeleted { updated.isDeleted = isDeleted }
+        if let reaction = updates.reaction { updated.reaction = reaction }
+        if let wasEdited = updates.wasEdited { updated.wasEdited = wasEdited }
+        if let translations = updates.translations {
+            // An edit replaces the translations: they belong to the old text.
+            updated.translations = translations
+            updated.translationPending = updates.translationPending
+            updated.translationPendingSince = updates.translationPending == true
+                ? Int64(Date().timeIntervalSince1970 * 1000) : nil
+        }
+
+        room.messages[index] = updated
         rooms[roomJID] = room
         saveToCache()
+    }
+
+    /// Applies a moderation notice to every targeted message of the room.
+    public func applyModerationNotice(_ notice: ModerationNotice) {
+        let bare = notice.roomJID.components(separatedBy: "/").first ?? notice.roomJID
+        guard var room = rooms[bare] else { return }
+        var changed = false
+        for index in room.messages.indices where Moderation.targets(notice, room.messages[index]) {
+            Moderation.apply(notice, to: &room.messages[index])
+            changed = true
+        }
+        if changed {
+            rooms[bare] = room
+            saveToCache()
+        }
+    }
+
+    /// Writes a translation result onto every copy whose id or client id is in `ids`.
+    /// - Returns: whether any message matched.
+    @discardableResult
+    public func applyTranslationUpdate(roomJID: String, ids: [String], translations: [String: MessageTranslation]?) -> Bool {
+        guard var room = rooms[roomJID] else { return false }
+        var matched = false
+        for index in room.messages.indices {
+            let message = room.messages[index]
+            guard ids.contains(message.id) || (message.xmppId.map(ids.contains) ?? false) else { continue }
+            AsyncTranslation.apply(translations, to: &room.messages[index])
+            matched = true
+        }
+        if matched {
+            rooms[roomJID] = room
+            saveToCache()
+        }
+        return matched
     }
 
     // MARK: - Reactions
@@ -598,6 +611,8 @@ public class RoomStore: ObservableObject {
 
             let senderLocal = msg.user.xmppUsername?
                 .components(separatedBy: "@").first ?? ""
+            // A blocked sender's messages never count toward unread.
+            if TrustSafetyStore.shared.isBlocked(senderLocal) { return acc }
             if !senderLocal.isEmpty, !currentUserLocal.isEmpty,
                senderLocal == currentUserLocal {
                 return acc
@@ -771,6 +786,9 @@ public struct PartialMessageUpdate {
     public var isDeleted: Bool?
     public var reaction: [String: ReactionMessage]?
     public var wasEdited: Bool?
+    /// Set (even to `.some(nil)`) to replace the translations, as an edit does.
+    public var translations: [String: MessageTranslation]??
+    public var translationPending: Bool?
 
     public init() {}
 }

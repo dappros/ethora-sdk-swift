@@ -45,6 +45,12 @@ struct MessageBubbleView: View {
     var quickReactions: [String] = EmojiShortcodes.defaultQuickReactions
     var repliesEnabled: Bool = true
     var accentColor: Color = .blue
+    /// Room of the message, for the scheduled-call card (who may edit, can it place calls).
+    var scheduledCallRoom: Room? = nil
+    /// False for an older announcement of a scheduled call that a newer one replaced.
+    var showsScheduledCallCard: Bool = true
+    /// Tap on the sender avatar (opens the profile).
+    var onAvatarTap: ((User) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.chatPalette) private var palette
     
@@ -53,8 +59,16 @@ struct MessageBubbleView: View {
 
     @State private var showContextMenu = false
     @State private var showReactionPicker = false
+    @ObservedObject private var trustSafety = TrustSafetyStore.shared
     
     var body: some View {
+        // A scheduled-call announcement wins over the system-message pill.
+        if let meta = message.scheduledCall {
+            return AnyView(Group {
+                if showsScheduledCallCard { ScheduledCallCard(meta: meta, room: scheduledCallRoom) }
+            })
+        }
+
         // System messages (`isSystemMessage="true"`) render as a centered pill, not a bubble.
         if message.isSystemMessage == "true" {
             return AnyView(SystemMessagePill(text: message.body))
@@ -69,14 +83,34 @@ struct MessageBubbleView: View {
         if let callLog = message.callLog {
             return AnyView(CallLogRowView(callLog: callLog))
         }
+
+        // A blocked sender's messages stay hidden (the day separator is kept elsewhere).
+        if !isUser, trustSafety.isBlocked(message.user.xmppUsername ?? message.user.id) {
+            return AnyView(
+                Text("\(UIStrings.t("message.blockedUserName")): \(UIStrings.t("message.blockedUser"))")
+                    .font(.footnote.italic())
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+            )
+        }
         
         let isConsecutive = previousMessage?.user.id == message.user.id
         
         @ViewBuilder
         func buildAvatarView() -> some View {
             if !isUser {
-                if showAvatar {
+                if showAvatar, message.senderMasked == true {
+                    // Suspended account: neutral avatar, no profile.
+                    Image(systemName: "person.crop.circle.fill")
+                        .resizable()
+                        .frame(width: 32, height: 32)
+                        .foregroundColor(.gray)
+                } else if showAvatar {
                     SizedAvatarView(user: message.user, size: 32)
+                        .opacity(trustSafety.isSuspended(message.user.xmppUsername) ? 0.5 : 1)
+                        .onTapGesture { onAvatarTap?(message.user) }
                 } else {
                     Color.clear.frame(width: 32, height: 32)
                 }
@@ -89,10 +123,15 @@ struct MessageBubbleView: View {
         func buildMessageContent() -> some View {
             VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
                 if !isUser && (!isConsecutive || !showAvatar) {
-                    Text(message.user.fullName)
-                        .font(.caption)
-                        .fontWeight(.semibold)
-                        .foregroundColor(isUser ? .white.opacity(0.8) : .blue)
+                    HStack(spacing: 4) {
+                        Text(message.senderMasked == true ? UIStrings.t("user.suspendedAccount") : message.user.fullName)
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .foregroundColor(isUser ? .white.opacity(0.8) : .blue)
+                        if message.senderMasked != true, trustSafety.isSuspended(message.user.xmppUsername) {
+                            SuspendedBadge()
+                        }
+                    }
                 }
                 
                 if !inThread, let quote = quotedText {
@@ -121,6 +160,10 @@ struct MessageBubbleView: View {
                     Text("This message was deleted")
                         .font(.callout.italic())
                         .foregroundColor(.secondary)
+                } else if let moderation = message.moderation {
+                    ModeratedMessageView(moderation: moderation, foregroundColor: messageTextColor) {
+                        buildMediaOrTextContent()
+                    }
                 } else {
                     buildMediaOrTextContent()
                 }
@@ -157,7 +200,7 @@ struct MessageBubbleView: View {
                             .foregroundColor(.white.opacity(0.7))
                     }
                     if isUser, message.failed == true {
-                        Text("not sent")
+                        Text(message.failedReason == "peer-suspended" ? UIStrings.t("peer.suspended.notDelivered") : "not sent")
                             .font(.caption2)
                             .foregroundColor(.red)
                     }
@@ -170,7 +213,8 @@ struct MessageBubbleView: View {
                         MessageStatusIndicatorView(
                             message: message,
                             receiptState: receiptState,
-                            onRetry: onRetry,
+                            // A message to a suspended account is never retried.
+                            onRetry: message.failedReason == "peer-suspended" ? nil : onRetry,
                             onDiscard: onDiscard
                         )
                     }
@@ -220,6 +264,7 @@ struct MessageBubbleView: View {
                 }()
                 
                 VStack(alignment: .leading, spacing: 6) {
+                    SensitiveMediaContainer(message: message, isUser: isUser) {
                     if message.mediaAttachments.count > 1 {
                         AttachmentAlbumView(
                             attachments: message.mediaAttachments,
@@ -240,6 +285,7 @@ struct MessageBubbleView: View {
                                 onMediaTap?(mediaMessage)
                             }
                         )
+                    }
                     }
 
                     // The caption typed with the files, shown under the media.

@@ -115,7 +115,8 @@ public final class CallService {
                 mode: result.mode,
                 livekitUrl: result.livekitUrl,
                 iceServers: result.iceServers,
-                group: result.group
+                group: result.group,
+                ringExpiresAt: result.expiresAt.map { Date(timeIntervalSince1970: Double($0) / 1000) }
             )
         } catch {
             CallStore.shared.setCallError(error.localizedDescription)
@@ -140,9 +141,10 @@ public final class CallService {
         #if canImport(CallKit)
         CallKitBridge.shared.localEnd(callId: snapshot.callId)
         #endif
-        if snapshot.mode == .p2p {
-            // The server relays the decline to the caller (there is no LiveKit
-            // webhook for a p2p call).
+        if snapshot.mode == .p2p || (!snapshot.isGroup && !(snapshot.callId ?? "").isEmpty) {
+            // The server relays the decline to the caller: there is no LiveKit webhook for a
+            // p2p call, and for a 1:1 LiveKit call it tears the room down when our socket is
+            // dead (answered from a push). A group call has no REST decline.
             CallsAPI.fireAndForget { await CallsAPI.reportCallState(.decline, callId: snapshot.callId) }
         }
         sendSignal(.declined, from: snapshot)

@@ -99,14 +99,19 @@ public struct PushNotificationsConfig {
     /// Host-supplied device tokens. Called once per signed-in user; each returned token is registered.
     /// The iOS SDK has no Firebase dependency, so an FCM token comes from here (or `PushNotificationManager.registerPushToken`).
     public let getPushTokens: (() async -> [PushTokenRegistration]?)?
+    /// Keeps the app icon badge equal to the unread total while the app is active. Default on;
+    /// false leaves the badge to the host.
+    public var syncAppBadge: Bool?
 
     public init(
         enabled: Bool? = nil,
         apiUrl: String? = nil,
         iconPath: String? = nil,
         badgePath: String? = nil,
-        getPushTokens: (() async -> [PushTokenRegistration]?)? = nil
+        getPushTokens: (() async -> [PushTokenRegistration]?)? = nil,
+        syncAppBadge: Bool? = nil
     ) {
+        self.syncAppBadge = syncAppBadge
         self.enabled = enabled
         self.apiUrl = apiUrl
         self.iconPath = iconPath

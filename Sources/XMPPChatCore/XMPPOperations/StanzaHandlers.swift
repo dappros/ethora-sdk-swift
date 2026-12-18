@@ -28,7 +28,8 @@ public class StanzaHandlers {
     var onHistoryMessageReceived: ((Message, String) -> Void)? // (message, roomJID)
     var onReactionReceived: ((ReactionUpdate) -> Void)?
     var onMessageDeleted: ((String, String) -> Void)? // (roomJID, messageId)
-    var onMessageEdited: ((String, String, String) -> Void)? // (roomJID, messageId, newText)
+    /// (roomJID, messageId, newText, translations of the new text, translation pending)
+    var onMessageEdited: ((String, String, String, [String: MessageTranslation]?, Bool) -> Void)?
     var onComposingChanged: ((String, String, String, Bool) -> Void)? // (roomJID, nickname, fullName, isComposing)
     var onReceiptReceived: ((String, String, String, Int64) -> Void)? // (roomJID, messageId, fromXmppUsername, timestamp)
     var onDisplayedMarkerReceived: ((String, String, String) -> Void)? // (roomJID, xmppUsername, messageId)
@@ -38,7 +39,7 @@ public class StanzaHandlers {
     var onGetChatRooms: (([RoomData]) -> Void)? // (rooms)
     var onNewRoomCreated: ((String) -> Void)? // (roomJID)
     var onGetLastMessageArchive: ((String, Bool, Int64?, Int64?) -> Void)? // (roomJID, historyComplete, lastMessageTimestamp, firstMessageTimestamp)
-    var onMessageError: ((String) -> Void)? // (roomJID)
+    var onMessageError: ((MessageErrorInfo) -> Void)?
     /// A paging page (`get-history:` query) closed by its <fin>: (roomJID, queryId, fin, requestedBefore)
     var onHistoryPageFin: ((String, String, MamCursor.Fin, Int64?) -> Void)?
     
@@ -90,9 +91,6 @@ public class StanzaHandlers {
         // Match TypeScript: try { const { data } = await getDataFromXml(stanza); } catch (error) { handleErrorMessageStanza(stanza); return; }
         guard let messageData = MessageParser.getDataFromStanza(stanza) else {
             // Match TypeScript: handleErrorMessageStanza(stanza)
-            if stanza.attributes["type"] == "error" {
-                onMessageError?(stanza.attributes["from"]?.components(separatedBy: "/").first ?? "")
-            }
             return
         }
         
@@ -141,7 +139,8 @@ public class StanzaHandlers {
             let editMessageId = replace.attributes["id"] ?? ""
             let newText = replace.attributes["text"] ?? ""
             if !editMessageId.isEmpty {
-                onMessageEdited?(editRoomJID, editMessageId, newText)
+                let translations = AsyncTranslation.parseValue(inner.getChild("translations")?.attributes["value"])
+                onMessageEdited?(editRoomJID, editMessageId, newText, translations, false)
                 return
             }
         }
@@ -294,7 +293,9 @@ public class StanzaHandlers {
         // CRITICAL: Get text from replace.attributes["text"], NOT from body.text
         // This matches TypeScript: replace.attrs.text
         let newText = replace.attributes["text"] ?? ""
-        onMessageEdited?(roomJID, messageId, newText)
+        let translations = AsyncTranslation.parseValue(stanza.getChild("translations")?.attributes["value"])
+        let pending = translations == nil && AsyncTranslation.hasPendingMark(stanza)
+        onMessageEdited?(roomJID, messageId, newText, translations, pending)
     }
     
     /// Handle composing (typing) indicator (handleComposing from TypeScript).
@@ -340,16 +341,25 @@ public class StanzaHandlers {
     }
     
     /// Handle presence in room (onPresenceInRoom from TypeScript)
-    public func onPresenceInRoom(_ stanza: XMPPStanza) {
-        // Match TypeScript: stanza.attrs.id === 'presenceInRoom' && !stanza.getChild('error')
-        guard stanza.attributes["id"] == "presenceInRoom",
+    public func onPresenceInRoom(_ stanza: XMPPStanza, ownUsername: String = "") {
+        // Web onPresenceInRoom: our join answer (id starts with presenceInRoom), no error.
+        guard (stanza.attributes["id"] ?? "").hasPrefix("presenceInRoom"),
               stanza.getChild("error") == nil else {
             return
         }
         
         let from = stanza.attributes["from"] ?? ""
         let roomJID = from.components(separatedBy: "/").first ?? ""
-        let role = stanza.getChild("x")?.getChild("item")?.attributes["role"] ?? ""
+        let x = stanza.children.first { $0.name == "x" && $0.attributes["xmlns"] == "http://jabber.org/protocol/muc#user" }
+            ?? stanza.getChild("x")
+        // Own presence: status 110, or the nick is our username (case-insensitive).
+        if !ownUsername.isEmpty, stanza.name == "presence" {
+            let nick = from.components(separatedBy: "/").dropFirst().first?.lowercased() ?? ""
+            let own = (ownUsername.components(separatedBy: "@").first ?? ownUsername).lowercased()
+            let has110 = x?.getChildren("status").contains { $0.attributes["code"] == "110" } ?? false
+            guard has110 || nick == own else { return }
+        }
+        let role = x?.getChild("item")?.attributes["role"] ?? ""
         onPresenceInRoom?(roomJID, role)
     }
     
@@ -369,24 +379,17 @@ public class StanzaHandlers {
         onChatInvite?(roomJID)
     }
     
-    /// Handle room kicked (onRoomKicked from TypeScript).
-    ///
-    /// Mirrors `ethora-chat-component/src/networking/stanzaHandlers.ts:562`:
-    /// the server confirms removal from a room with a `<presence
-    /// type="unavailable">` carrying status `110` (this user) **and** `321`
-    /// (membership lost — fired by ejabberd both on explicit kick and on
-    /// `DELETE /chats`). Any other `unavailable` presence is just another
-    /// occupant leaving and must not delete the room locally.
-    public func onRoomKicked(_ stanza: XMPPStanza) {
-        guard stanza.attributes["type"] == "unavailable" else { return }
-        guard let xElement = stanza.getChild("x") else { return }
-        let statusCodes = xElement.getChildren("status").compactMap { $0.attributes["code"] }
-        guard statusCodes.contains("110"), statusCodes.contains("321") else { return }
-
-        let from = stanza.attributes["from"] ?? ""
-        let roomJID = from.components(separatedBy: "/").first ?? ""
-        guard !roomJID.isEmpty else { return }
+    /// Handle a forced exit (web `onRoomKicked`): kick, ban or destroy, see `RoomRemoval.forcedExitRoom`.
+    /// Another occupant leaving is ignored.
+    public func onRoomKicked(_ stanza: XMPPStanza, ownUsername: String = "") {
+        guard let roomJID = RoomRemoval.forcedExitRoom(stanza, ownUsername: ownUsername) else { return }
         onRoomKicked?(roomJID)
+    }
+
+    /// A room join refused with `forbidden` (web `roomJoinRefused.ts`).
+    public func onRoomJoinRefused(_ stanza: XMPPStanza) {
+        guard let roomJID = RoomRemoval.joinRefusedRoom(stanza) else { return }
+        Task { @MainActor in RoomRemoval.checkJoinRefused(jid: roomJID) }
     }
     
     /// Handle get chat rooms (onGetChatRooms from TypeScript)
@@ -414,16 +417,21 @@ public class StanzaHandlers {
         onGetLastMessageArchive?(roomJID, false, nil, nil)
     }
     
-    /// Handle message error (onMessageError from TypeScript)
-    public func onMessageError(_ stanza: XMPPStanza, client: XMPPClient?) {
-        guard stanza.name == "message",
-              stanza.attributes["type"] == "error" else {
-            return
-        }
-        
-        let from = stanza.attributes["from"] ?? ""
-        let roomJID = from.components(separatedBy: "/").first ?? ""
-        onMessageError?(roomJID)
+    /// Handle a message error (web `onMessageError`). Posts `XMPPMessageError` so the open room
+    /// can settle the send: a dedup `<conflict/>` means delivered, anything else fails it.
+    /// - Returns: true when the stanza was an error (it must go no further).
+    @discardableResult
+    public func onMessageError(_ stanza: XMPPStanza, client: XMPPClient?) -> Bool {
+        guard stanza.name == "message", stanza.attributes["type"] == "error" else { return false }
+        guard let info = MessageErrorInfo.parse(stanza) else { return true }
+        print("[message_error] \(info.isDuplicateConflict ? "duplicate_confirmed" : info.condition) id=\(info.id) room=\(info.roomJID)")
+        onMessageError?(info)
+        NotificationCenter.default.post(
+            name: NSNotification.Name("XMPPMessageError"),
+            object: nil,
+            userInfo: ["info": info]
+        )
+        return true
     }
     
     /// Handle IQ error responses for get-history queries

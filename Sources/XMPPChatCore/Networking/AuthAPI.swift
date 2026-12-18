@@ -452,7 +452,11 @@ public struct AuthAPI {
     ) async throws -> UploadResponse {
         let resolvedBaseURL = try await AppConfig.resolveBaseURL(baseURL)
 
-        if let chatName = chatName, !chatName.isEmpty, !secureUploadFlag.isUnavailable {
+        // uploads.endpoint: auto (secure, then legacy on a missing route), secure (no fallback),
+        // legacy (never the secure route).
+        let endpoint = await MainActor.run { ConfigStore.shared.config.uploads?.endpoint } ?? .auto
+        if endpoint != .legacy, let chatName = chatName, !chatName.isEmpty,
+           endpoint == .secure || !secureUploadFlag.isUnavailable {
             do {
                 return try await postUploadFile(
                     url: secureUploadURL(baseURL: resolvedBaseURL),
@@ -464,7 +468,7 @@ public struct AuthAPI {
                     clientEncrypted: clientEncrypted
                 )
             } catch {
-                guard shouldFallBackToLegacyUpload(error) else { throw error }
+                guard endpoint == .auto, shouldFallBackToLegacyUpload(error) else { throw error }
                 secureUploadFlag.markUnavailable()
                 print("[AuthAPI] /v2/files/secure unavailable, falling back to /v1/files/ for this session: \(error)")
             }
@@ -493,7 +497,8 @@ public struct AuthAPI {
 
     /// Whether an upload error means "this route is not served here" (so the legacy route is tried).
     /// Mirrors `canFallBackToLegacyUpload` in web auth.api.ts: a 401 belongs to the refresh path, a 413
-    /// fails the same way on either route, and transport-level failures say nothing about the route.
+    /// fails the same way on either route, a 422 is a content refusal (sensitive media) the legacy route
+    /// would bypass, and transport-level failures say nothing about the route.
     static func shouldFallBackToLegacyUpload(_ error: Error) -> Bool {
         if let urlError = error as? URLError {
             switch urlError.code {
@@ -504,7 +509,7 @@ public struct AuthAPI {
             }
         }
         if case AuthAPIError.httpError(let status, _) = error {
-            return status != 401 && status != 413
+            return status != 401 && status != 413 && status != 422
         }
         return true
     }
@@ -621,6 +626,38 @@ public struct UploadResult: Codable {
     public let updatedAt: String?
     public let isPrivate: Bool?
     public let __v: Int?
+    /// Server content check: the file may contain explicit content (bool or "true").
+    public let sensitive: LenientBool?
+    public let sensitiveCategory: String?
+}
+
+/// A boolean the server may send as `true` or `"true"`.
+public struct LenientBool: Codable, Equatable {
+    public let value: Bool
+    public init(_ value: Bool) { self.value = value }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let b = try? c.decode(Bool.self) { value = b } else { value = (try? c.decode(String.self)) == "true" }
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(value)
+    }
+}
+
+extension AuthAPI {
+    /// `422 UPLOAD_BLOCKED_SENSITIVE`: the file was refused for explicit content. Never retried.
+    public static func isUploadBlockedSensitive(_ error: Error) -> Bool {
+        guard case AuthAPIError.httpError(422, let body) = error else { return false }
+        return TrustSafetyAPI.errorCode(fromBody: body) == "UPLOAD_BLOCKED_SENSITIVE"
+    }
+
+    /// A message is sensitive when any file is; the first flagged file names the category.
+    public static func sensitivity(of results: [UploadResult]) -> (isSensitive: Bool, category: String?) {
+        guard let first = results.first(where: { $0.sensitive?.value == true }) else { return (false, nil) }
+        let category = (first.sensitiveCategory ?? "").trimmingCharacters(in: .whitespaces)
+        return (true, category.isEmpty ? nil : category)
+    }
 }
 
 public enum AuthAPIError: Error, LocalizedError {

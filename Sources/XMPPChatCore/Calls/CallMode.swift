@@ -50,6 +50,8 @@ public struct ParsedCallTokenAttrs: Equatable, Sendable {
     public var callerName: String
     /// Caller's xmppUsername when well formed. Same trust rule.
     public var caller: String?
+    /// Server ring deadline (epoch ms) when positive. Same trust rule.
+    public var expiresAt: Int64? = nil
 }
 
 public enum CallModeParsing {
@@ -74,8 +76,23 @@ public enum CallModeParsing {
             iceServers: mode == .p2p && !iceList.isEmpty ? iceList : nil,
             livekitUrl: mode == .livekit ? normalizeLivekitUrl(attrs["livekitUrl"]) : nil,
             callerName: sanitizeCallName(attrs["callerName"]),
-            caller: sanitizeXmppUsername(attrs["caller"])
+            caller: sanitizeXmppUsername(attrs["caller"]),
+            expiresAt: positiveEpochMs(attrs["expiresAt"])
         )
+    }
+
+    /// Epoch milliseconds from an attribute or JSON value, nil unless a positive number.
+    public static func positiveEpochMs(_ value: Any?) -> Int64? {
+        let number: Double?
+        if let n = value as? NSNumber {
+            number = n.doubleValue
+        } else if let s = value as? String {
+            number = Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        } else {
+            number = nil
+        }
+        guard let number, number.isFinite, number > 0 else { return nil }
+        return Int64(number)
     }
 
     public static func isTrueish(_ value: String?) -> Bool {
@@ -233,6 +250,8 @@ public struct CallCreateResult: Equatable, Sendable {
     public var livekitUrl: String?
     public var iceServers: [IceServerConfig]
     public var ttlSeconds: Double?
+    /// Server ring deadline (epoch ms), when sent.
+    public var expiresAt: Int64? = nil
 
     public init(
         callId: String? = nil,
@@ -281,7 +300,7 @@ extension CallModeParsing {
         let callId = callIdRaw.isEmpty ? nil : callIdRaw
         if mode == .p2p, callId == nil { throw CallCreateError.missingCallId }
         let ttl = (d["ttlSeconds"] as? NSNumber)?.doubleValue
-        return CallCreateResult(
+        var result = CallCreateResult(
             callId: callId,
             mode: mode,
             kind: CallKind(rawValue: kindRaw) ?? fallbackKind,
@@ -290,6 +309,8 @@ extension CallModeParsing {
             iceServers: mode == .p2p ? normalizeIceServers(object: d["iceServers"]) : [],
             ttlSeconds: (ttl ?? 0) > 0 ? ttl : nil
         )
+        result.expiresAt = positiveEpochMs(d["expiresAt"])
+        return result
     }
 }
 

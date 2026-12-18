@@ -15,6 +15,7 @@ import XMPPChatCore
 
 public struct URLPreviewCard: View {
     @Environment(\.chatPalette) private var palette
+    @Environment(\.openURL) private var openURL
     let url: String
     let isUserMessage: Bool
     
@@ -85,12 +86,9 @@ public struct URLPreviewCard: View {
         )
         .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
         .onTapGesture {
+            // Through openURL, so the chat can open a shared chat link in place.
             if let url = URL(string: url) {
-                #if os(iOS)
-                UIApplication.shared.open(url)
-                #elseif os(macOS)
-                NSWorkspace.shared.open(url)
-                #endif
+                openURL(url)
             }
         }
     }

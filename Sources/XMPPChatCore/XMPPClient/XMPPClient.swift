@@ -194,6 +194,7 @@ public class XMPPClient {
     // MARK: - Connection Management
     // Match TypeScript: async initializeClient()
     private func initializeClient() {
+        guard !reconnectSuppressed else { return }
         // Prevent multiple simultaneous connection attempts
         guard !isConnecting else {
             //NSlog("⚠️ Connection already in progress, skipping initializeClient")
@@ -391,10 +392,17 @@ public class XMPPClient {
         }
     }
     
+    /// Set when the API reports the account suspended or archived: no reconnects from then on.
+    public var reconnectSuppressed = false
+
     private func reconnect() async {
         presencesReady = false
         
         guard !reconnecting else { return }
+        guard !reconnectSuppressed else {
+            logStep("reconnect:suppressed-account-blocked")
+            return
+        }
         guard isBrowserOnline() else {
             logStep("reconnect:skipped-offline")
             return
@@ -1016,6 +1024,8 @@ extension XMPPClient: XMPPStreamDelegate {
     /// it. If the probe times out, the caller (`SessionRecoveryManager`)
     /// forces a hard reconnect rather than relying on `status == .online`.
     public func pingProbe(timeout: TimeInterval = 2.0) async -> Bool {
+        // Sends still waiting for their echo: the server is busy, not gone. Do not probe (RN D3).
+        if await OutboundSendTracker.shared.hasSendsAwaitingEcho() { return status == .online }
         guard status == .online,
               let stream = xmppStream,
               stream.checkConnected() else {
@@ -1109,7 +1119,7 @@ extension XMPPClient: XMPPStreamDelegate {
         // "phantom unread" in an otherwise empty room (lastMessage =
         // nil, yet unread > 0).
         let trimmedBody = message.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedBody.isEmpty && message.isMediafile != "true" {
+        if trimmedBody.isEmpty && message.isMediafile != "true" && message.moderation == nil {
             print("⏭️ processIncomingMessage skipped — empty body, not media — id=\(message.id) room=\(roomJID)")
             return
         }
@@ -1396,17 +1406,12 @@ extension XMPPClient: XMPPStreamDelegate {
         // React `stanzaHandlers.ts:562` — drop the room from RoomStore and
         // post a notification so any RoomListViewModel that already mirrors
         // the room into its own array can pop the row immediately.
-        handlers.onRoomKicked = { [weak self] (roomJID: String) in
-            guard let self = self, !roomJID.isEmpty else { return }
+        handlers.onRoomKicked = { (roomJID: String) in
+            guard !roomJID.isEmpty else { return }
             print("🗑️ XMPPClient: Room destroyed/kicked — \(roomJID)")
             Task { @MainActor in
-                RoomStore.shared.deleteRoom(jid: roomJID)
+                RoomRemoval.removeRoom(jid: roomJID)
             }
-            NotificationCenter.default.post(
-                name: NSNotification.Name("XMPPRoomDeleted"),
-                object: self,
-                userInfo: ["roomJID": roomJID]
-            )
         }
 
         // Typing indicator. Every typer is kept (not just the last one) and
@@ -1499,32 +1504,37 @@ extension XMPPClient: XMPPStreamDelegate {
         }
         
         // Set up edit message handler
-        handlers.onMessageEdited = { [weak self] (roomJID: String, messageId: String, newText: String) in
-            //print("✏️ XMPPClient: Message edited in room \(roomJID) for message \(messageId)")
+        handlers.onMessageEdited = { [weak self] (roomJID: String, messageId: String, newText: String, translations: [String: MessageTranslation]?, pending: Bool) in
             guard let self = self else { return }
-            
-            // Update RoomStore (must be on MainActor)
+
+            // Update RoomStore (must be on MainActor). The edit brings its own translations (or a
+            // pending mark); the old ones belong to the old text and are dropped.
             Task { @MainActor in
                 var updates = PartialMessageUpdate()
                 updates.body = newText
                 // XEP-0308 edit: drives the "(edited)" label (web isEdited).
                 updates.wasEdited = true
+                updates.translations = .some(translations)
+                updates.translationPending = pending
                 RoomStore.shared.updateMessage(
                     roomJID: roomJID,
                     messageId: messageId,
                     updates: updates
                 )
             }
-            
+
             // Post notification so ChatRoomViewModel can update its local messages array
+            var info: [String: Any] = [
+                "roomJID": roomJID,
+                "messageId": messageId,
+                "newText": newText,
+                "translationPending": pending,
+            ]
+            if let translations { info["translations"] = translations }
             NotificationCenter.default.post(
                 name: NSNotification.Name("XMPPMessageEdited"),
                 object: self,
-                userInfo: [
-                    "roomJID": roomJID,
-                    "messageId": messageId,
-                    "newText": newText
-                ]
+                userInfo: info
             )
         }
     }

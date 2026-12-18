@@ -21,14 +21,22 @@ struct ChatHeaderView: View {
     let onInfo: (() -> Void)?
     var onSearch: (() -> Void)? = nil
     @State private var showLanguageSheet = false
+    @State private var showScheduleForm = false
 
     /// The globe button shows when translation is on and the host has not hidden the selector.
     private var showsLanguageButton: Bool {
         let translates = ConfigStore.shared.config.translates
+        // `languages: []` means there is no translation server to pick a language for.
         return translates?.enabled == true && translates?.showLanguageSelector != false
+            && translates?.languages?.isEmpty != true
     }
     /// Re-renders when a call starts or ends, so the buttons hide while busy.
     @ObservedObject private var callStore: CallStore = .shared
+    @ObservedObject private var trustSafety: TrustSafetyStore = .shared
+
+    /// The peer of a 1:1 room, for its avatar and the suspended state.
+    private var peer: RoomMember? { room.peerMember(selfXmppUsername: currentUserXmppUsername) }
+    private var peerSuspended: Bool { trustSafety.isSuspended(peer?.xmppUsername) }
     
     init(
         room: Room,
@@ -154,7 +162,9 @@ struct ChatHeaderView: View {
                 .padding(.trailing, 8)
             }
             
-            if let icon = room.icon, let url = URL(string: icon) {
+            if let icon = (room.icon?.isEmpty == false ? room.icon : nil)
+                ?? room.peerAvatar(selfXmppUsername: currentUserXmppUsername, usersSet: RoomStore.shared.usersSet),
+               let url = SecureFileURL.currentURL(icon) {
                 AsyncImage(url: url) { image in
                     image
                         .resizable()
@@ -170,8 +180,11 @@ struct ChatHeaderView: View {
             Spacer()
             
             VStack(alignment: .center, spacing: 4) {
-                Text(resolvedRoomTitle)
-                    .font(.headline)
+                HStack(spacing: 4) {
+                    Text(resolvedRoomTitle)
+                        .font(.headline)
+                    if peerSuspended { SuspendedBadge() }
+                }
                 
                 if isTyping && !typingUserNames.isEmpty {
                     HStack(spacing: 2) {
@@ -212,7 +225,17 @@ struct ChatHeaderView: View {
                 .accessibilityLabel(UIStrings.t("language.select"))
             }
 
-            if CallService.shared.canStartCall(room: room, config: videoCalls) {
+            if ScheduledCallRules.isEnabled(ConfigStore.shared.config), ScheduledCallUI.canPlaceCalls(in: room), !peerSuspended {
+                Button {
+                    showScheduleForm = true
+                } label: {
+                    Image(systemName: "calendar.badge.plus")
+                        .font(.title3)
+                        .foregroundColor(primaryColor)
+                }
+                .accessibilityLabel(UIStrings.t("scheduledCall.action.schedule"))
+            }
+            if CallService.shared.canStartCall(room: room, config: videoCalls), !peerSuspended {
                 if videoCalls?.enableAudioCalls == true {
                     Button {
                         Task { await CallService.shared.placeCall(room: room, kind: .audio) }
@@ -244,6 +267,9 @@ struct ChatHeaderView: View {
         .padding()
         .sheet(isPresented: $showLanguageSheet) {
             TranslationLanguageSheet()
+        }
+        .sheet(isPresented: $showScheduleForm) {
+            ScheduleCallForm(roomJid: room.jid) { showScheduleForm = false }
         }
         #if os(iOS)
         .background(Color(uiColor: .systemBackground))

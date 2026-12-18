@@ -80,6 +80,7 @@ final class MediaUploadAndStanzaTests: XCTestCase {
         XCTAssertTrue(AuthAPI.shouldFallBackToLegacyUpload(URLError(.cannotFindHost)))
         XCTAssertFalse(AuthAPI.shouldFallBackToLegacyUpload(AuthAPIError.httpError(401, "")))
         XCTAssertFalse(AuthAPI.shouldFallBackToLegacyUpload(AuthAPIError.httpError(413, "")))
+        XCTAssertFalse(AuthAPI.shouldFallBackToLegacyUpload(AuthAPIError.httpError(422, #"{"code":"UPLOAD_BLOCKED_SENSITIVE"}"#)))
         XCTAssertFalse(AuthAPI.shouldFallBackToLegacyUpload(URLError(.timedOut)))
     }
 

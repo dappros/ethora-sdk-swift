@@ -17,13 +17,8 @@ public struct ReportModal: View {
     @State private var additionalInfo: String = ""
     @Environment(\.dismiss) var dismiss
     
-    private let reportReasons = [
-        "Spam",
-        "Harassment",
-        "Inappropriate Content",
-        "Violence",
-        "Other"
-    ]
+    /// Server categories (web `REPORT_CATEGORIES`); the selection is the category id.
+    private let reportReasons = RoomsAPI.reportCategoryOptions
     
     public enum ReportType {
         case message
@@ -46,8 +41,8 @@ public struct ReportModal: View {
             Form {
                 Section("Reason") {
                     Picker("Select Reason", selection: $selectedReason) {
-                        ForEach(reportReasons, id: \.self) { reason in
-                            Text(reason).tag(reason)
+                        ForEach(reportReasons, id: \.id) { reason in
+                            Text(UIStrings.t(reason.labelKey)).tag(reason.id)
                         }
                     }
                 }

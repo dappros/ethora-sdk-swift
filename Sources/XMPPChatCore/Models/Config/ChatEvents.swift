@@ -9,16 +9,33 @@ public struct ChatEventHandlers {
     public let onMessageSent: ((MessageSentEvent) -> Void)?
     public let onMessageFailed: ((MessageFailedEvent) -> Void)?
     public let onMessageEdited: ((MessageEditedEvent) -> Void)?
+    /// Every inbound `<message/>` stanza, raw, before any SDK routing. E2EE payloads may still be encrypted.
+    public var onXmppEvent: ((XmppMessageEvent) -> Void)?
+    /// The server changed the chat component config (`chat-component-config-updated`).
+    public var onChatComponentConfigUpdated: ((ChatComponentConfigUpdate) -> Void)?
     
     public init(
         onMessageSent: ((MessageSentEvent) -> Void)? = nil,
         onMessageFailed: ((MessageFailedEvent) -> Void)? = nil,
-        onMessageEdited: ((MessageEditedEvent) -> Void)? = nil
+        onMessageEdited: ((MessageEditedEvent) -> Void)? = nil,
+        onXmppEvent: ((XmppMessageEvent) -> Void)? = nil,
+        onChatComponentConfigUpdated: ((ChatComponentConfigUpdate) -> Void)? = nil
     ) {
         self.onMessageSent = onMessageSent
         self.onMessageFailed = onMessageFailed
         self.onMessageEdited = onMessageEdited
+        self.onXmppEvent = onXmppEvent
+        self.onChatComponentConfigUpdated = onChatComponentConfigUpdated
     }
+}
+
+/// Payload of `onXmppEvent` (web `XmppMessageEvent`).
+public struct XmppMessageEvent {
+    public let stanza: String
+    public let from: String?
+    public let to: String?
+    public let id: String?
+    public let type: String?
 }
 
 public struct MessageSentEvent {

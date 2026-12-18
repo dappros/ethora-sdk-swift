@@ -87,6 +87,11 @@ public final class LogoutManager {
         if options.clearCaches {
             RoomStore.shared.clearAll()
             MessageCache.shared.clearAll()
+            OutboundSendTracker.shared.clearAll()
+            PendingTranslationBuffer.shared.clear()
+            OnDemandTranslation.shared.reset()
+            TrustSafetyStore.shared.reset()
+            RemoteAppearance.shared.reset()
             // Unread/last-read keys are maintained by UseUnreadMessagesCounter
             // directly through UserDefaults — clear them here so they don't
             // leak between sessions of two different users.

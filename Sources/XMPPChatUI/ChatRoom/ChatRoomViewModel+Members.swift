@@ -26,7 +26,13 @@ extension ChatRoomViewModel {
         let username = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !username.isEmpty, !chatName.isEmpty else { return }
 
-        let added = try await RoomsAPI.postAddRoomMember(chatName: chatName, members: [username])
+        let added: [RoomMember]
+        do {
+            added = try await RoomsAPI.postAddRoomMember(chatName: chatName, members: [username])
+        } catch {
+            try await TrustSafetyAPI.rethrowPeerSuspended(error, usernames: [username])
+            throw error
+        }
 
         if let conference = ConfigStore.shared.config.xmppSettings?.conference, !conference.isEmpty {
             client.operations.inviteRoomRequest(to: username, roomJid: room.jid, chatDomain: conference)
@@ -50,12 +56,7 @@ extension ChatRoomViewModel {
 
     /// Reports the whole room.
     func reportRoom(category: String, text: String?) async throws {
-        guard !chatName.isEmpty else { return }
-        _ = try await RoomsAPI.postReportRoom(
-            chatName: chatName,
-            category: category,
-            text: (text ?? "").isEmpty ? nil : text
-        )
+        await ChatRoomActions.reportRoom(jid: room.jid, category: category, details: text)
     }
 
     /// Leaves the room (presence, REST self removal, local hide), like the list swipe.
@@ -76,5 +77,74 @@ extension ChatRoomViewModel {
         RoomStore.shared.updateRoom(jid: room.jid, updates: update)
         room.members = members
         room.usersCnt = members.count
+    }
+
+    // MARK: - Room administration (web ChatProfileModal)
+
+    /// Moderators of a group or public room manage it (Delete chat, edit name and picture).
+    var canManageRoom: Bool {
+        room.isModerator && room.type != .private && ConfigStore.shared.config.disableRoomConfig != true
+    }
+
+    /// Saves the room name and description (`PATCH /v1/chats/my/{name}`), then updates the local room.
+    func saveRoomInfo(title: String, description: String?) async -> Bool {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDescription = description?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, !chatName.isEmpty else { return false }
+        do {
+            try await TrustSafetyAPI.patchMyChat(chatName: chatName, title: trimmedTitle, description: trimmedDescription)
+        } catch {
+            ToastManager.shared.show(UIStrings.t("toast.failedToUpdateChat"), type: .error)
+            return false
+        }
+        var patch = PartialRoomUpdate()
+        patch.title = trimmedTitle
+        patch.description = trimmedDescription
+        RoomStore.shared.updateRoom(jid: room.jid, updates: patch)
+        room.title = trimmedTitle
+        if let trimmedDescription { room.description = trimmedDescription }
+        ToastManager.shared.show(UIStrings.t("toast.chatInfoUpdated"), type: .success)
+        return true
+    }
+
+    /// Room picture through REST only: upload, `PATCH {picture}`, and only then the local icon.
+    /// Nil removes the picture. No XMPP room-image IQ (it can look like a forced exit).
+    func setRoomPicture(_ png: Data?) async -> Bool {
+        guard !chatName.isEmpty else { return false }
+        do {
+            var location = ""
+            if let png {
+                guard let token = UserStore.shared.token else { return false }
+                let upload = try await AuthAPI.uploadFile(fileData: png, fileName: "avatar.png", mimeType: "image/png", token: token)
+                guard let uploaded = upload.results.first?.location, !uploaded.isEmpty else {
+                    throw RoomsAPIError.decodeError("upload returned no location")
+                }
+                location = uploaded
+            }
+            try await TrustSafetyAPI.patchMyChat(chatName: chatName, picture: location)
+            var patch = PartialRoomUpdate()
+            patch.icon = location
+            patch.picture = location
+            RoomStore.shared.updateRoom(jid: room.jid, updates: patch)
+            room.icon = location.isEmpty ? nil : location
+            room.picture = location
+            return true
+        } catch {
+            ToastManager.shared.show(UIStrings.t("toast.failedToUpdateChat"), type: .error)
+            return false
+        }
+    }
+
+    /// Deletes the room for everyone (`DELETE /v1/chats {name}`), then drops it locally.
+    func deleteChat() async -> Bool {
+        guard !chatName.isEmpty else { return false }
+        do {
+            _ = try await RoomsAPI.deleteRoom(name: chatName)
+        } catch {
+            ToastManager.shared.show(UIStrings.t("toast.error"), type: .error)
+            return false
+        }
+        RoomRemoval.removeRoom(jid: room.jid)
+        return true
     }
 }

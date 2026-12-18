@@ -53,15 +53,30 @@ public struct PushTokenRegistration: Codable, Equatable {
 public struct PushAPI {
     // MARK: - Request bodies
 
+    /// Field order follows RN: registrationToken, deviceType, tokenType?, language?, deviceId?.
+    /// Nil fields are left out.
     struct SubscriptionBody: Encodable {
         let registrationToken: String
         let deviceType: String
-        let tokenType: String?
+        var tokenType: String?
+        var language: String?
+        var deviceId: String?
     }
 
-    struct LegacySubscriptionBody: Encodable {
-        let registrationToken: String
-        let deviceType: String
+    /// API servers that refused `deviceId` (422) during this launch.
+    private static let refusedDeviceIdLock = NSLock()
+    private static var refusedDeviceId: Set<String> = []
+
+    static func deviceIdRefused(_ base: URL) -> Bool {
+        refusedDeviceIdLock.lock()
+        defer { refusedDeviceIdLock.unlock() }
+        return refusedDeviceId.contains(base.host ?? base.absoluteString)
+    }
+
+    private static func markDeviceIdRefused(_ base: URL) {
+        refusedDeviceIdLock.lock()
+        refusedDeviceId.insert(base.host ?? base.absoluteString)
+        refusedDeviceIdLock.unlock()
     }
 
     struct ReleaseBody: Encodable {
@@ -94,36 +109,46 @@ public struct PushAPI {
         tokenType: PushTokenType,
         deviceType: PushDeviceType,
         authToken: String? = nil,
-        baseURL: URL? = nil
+        baseURL: URL? = nil,
+        language: String? = nil,
+        deviceId: String? = nil
     ) async throws {
         let base = try await AppConfig.resolveBaseURL(baseURL)
         let url = subscriptionURL(base: base, appId: appId)
         let encoder = JSONEncoder()
+        let trimmedLanguage = language?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let first = try encoder.encode(SubscriptionBody(
+        var body = SubscriptionBody(
             registrationToken: registrationToken,
             deviceType: deviceType.rawValue,
-            tokenType: tokenType.rawValue
-        ))
-        let response = try await send(method: "POST", url: url, body: first, authToken: authToken)
-        if (200..<300).contains(response.statusCode) {
-            return
-        }
-
+            tokenType: tokenType.rawValue,
+            language: (trimmedLanguage ?? "").isEmpty ? nil : trimmedLanguage,
+            deviceId: deviceIdRefused(base) ? nil : deviceId
+        )
         let canDowngrade = tokenType == .apns || tokenType == .fcm
-        if canDowngrade, response.statusCode == 422, isUnknownFieldResponse(response.data) {
-            let retryBody = try encoder.encode(LegacySubscriptionBody(
-                registrationToken: registrationToken,
-                deviceType: deviceType.rawValue
-            ))
-            let retry = try await send(method: "POST", url: url, body: retryBody, authToken: authToken)
-            guard (200..<300).contains(retry.statusCode) else {
-                throw PushAPIError.httpError(retry.statusCode, errorMessage(retry.data))
+        // Older servers refuse fields they do not know with 422: drop deviceId, then language,
+        // then tokenType, one retry each.
+        for _ in 0..<4 {
+            let response = try await send(method: "POST", url: url, body: try encoder.encode(body), authToken: authToken)
+            if (200..<300).contains(response.statusCode) { return }
+            let message = errorMessage(response.data)
+            guard response.statusCode == 422 else {
+                throw PushAPIError.httpError(response.statusCode, message)
             }
-            return
+            if body.deviceId != nil, message.range(of: "deviceId", options: .caseInsensitive) != nil {
+                body.deviceId = nil
+                markDeviceIdRefused(base)
+            } else if body.language != nil,
+                      message.range(of: "language", options: .caseInsensitive) != nil
+                        || isUnknownFieldResponse(response.data) {
+                body.language = nil
+            } else if canDowngrade, body.tokenType != nil, isUnknownFieldResponse(response.data) {
+                body.tokenType = nil
+            } else {
+                throw PushAPIError.httpError(response.statusCode, message)
+            }
         }
-
-        throw PushAPIError.httpError(response.statusCode, errorMessage(response.data))
+        throw PushAPIError.httpError(422, "registration refused")
     }
 
     /// Release a registered token on the backend (logout, or the token was replaced).

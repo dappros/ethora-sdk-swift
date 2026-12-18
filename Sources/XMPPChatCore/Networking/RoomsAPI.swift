@@ -11,6 +11,12 @@ import os.log
 public struct RoomsAPI {
     public struct RoomsResponse: Codable {
         public let items: [ApiRoom]
+        /// Users the caller blocked (web `blockedUsers` next to `items`).
+        public let blockedUsers: [BlockedUserRef]?
+    }
+
+    public struct BlockedUserRef: Codable {
+        public let xmppUsername: String?
     }
 
     static func performRequest<T: Codable>(
@@ -27,6 +33,11 @@ public struct RoomsAPI {
         
         guard let token = token else {
             throw RoomsAPIError.networkError("No user token available. Please login first.")
+        }
+
+        // A suspended or archived account: refuse locally, the server would only say it again.
+        if let refusal = await MainActor.run(body: { TrustSafetyStore.shared.accountBlockedBody }) {
+            throw RoomsAPIError.httpError(403, refusal)
         }
         
         var request = URLRequest(url: url)
@@ -65,6 +76,9 @@ public struct RoomsAPI {
                 
                 if !(200..<300).contains(httpResponse.statusCode) {
                     let errorBody = String(data: data, encoding: .utf8) ?? "<no body>"
+                    if let blocked = TrustSafetyAPI.accountBlockedInfo(status: httpResponse.statusCode, body: errorBody) {
+                        await MainActor.run { TrustSafetyStore.shared.markAccountBlocked(blocked, body: errorBody) }
+                    }
                     throw RoomsAPIError.httpError(httpResponse.statusCode, errorBody)
                 }
             }

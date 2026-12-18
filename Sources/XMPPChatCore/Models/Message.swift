@@ -11,7 +11,7 @@ public struct Message: Codable, Identifiable, Equatable {
     public let id: String
     public let user: User
     public let date: Date
-    public let body: String
+    public var body: String
     public let roomJid: String
     public var key: String?
     public var coinsInMessage: String?
@@ -70,6 +70,23 @@ public struct Message: Codable, Identifiable, Equatable {
     public var e2eeKeys: [String]?
     /// True when the attachments of this message are sealed (client-side encrypted).
     public var clientEncrypted: Bool?
+    /// The media was flagged sensitive by the server (`<data isSensitive="true">`). Covered until revealed.
+    public var isSensitive: Bool?
+    public var sensitiveCategory: String?
+    /// A scheduled-call announcement (`<data type="scheduledCall">`): drawn as the invite card.
+    public var scheduledCall: ScheduledCallMeta?
+    /// Moderation state of this message (`<moderation xmlns="urn:ethora:moderation">`).
+    public var moderation: MessageModeration?
+    /// The sender is a suspended account: neutral name and avatar, no profile.
+    public var senderMasked: Bool?
+    /// Why a send failed when it is not a plain timeout, e.g. "peer-suspended" (no Retry then).
+    public var failedReason: String?
+    /// The server is translating this message (`<translation-pending xmlns="ethora:translate"/>`
+    /// or an on-demand request). Session only: never written to the cache, so a restart never
+    /// shows a stale "Translating...".
+    @SessionOnly public var translationPending: Bool? = nil
+    /// When the pending mark was set (epoch ms), for the 3 min pending window.
+    @SessionOnly public var translationPendingSince: Int64? = nil
     
     public init(
         id: String,
@@ -194,3 +211,32 @@ public struct LastMessage: Codable, Equatable {
     }
 }
 
+
+
+// MARK: - Session-only fields
+
+/// A stored property that is neither encoded nor decoded: it lives for the session only.
+@propertyWrapper
+public struct SessionOnly<Value: Equatable>: Equatable, Codable {
+    public var wrappedValue: Value?
+
+    public init(wrappedValue: Value?) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public init(from decoder: Decoder) throws {
+        wrappedValue = nil
+    }
+
+    public func encode(to encoder: Encoder) throws {}
+}
+
+extension KeyedDecodingContainer {
+    public func decode<T>(_ type: SessionOnly<T>.Type, forKey key: Key) throws -> SessionOnly<T> {
+        SessionOnly(wrappedValue: nil)
+    }
+}
+
+extension KeyedEncodingContainer {
+    public mutating func encode<T>(_ value: SessionOnly<T>, forKey key: Key) throws {}
+}

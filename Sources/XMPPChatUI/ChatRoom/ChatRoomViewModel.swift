@@ -70,18 +70,9 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
     /// without touching the actor-isolated `room` property.
     private let ownedRoomJID: String
 
-    /// Web marks an unacknowledged text send as failed after 12 s
-    /// (SEND_FAILURE_TIMEOUT_MS). Stamped via `Message.pendingSince`, so the
-    /// rule survives app backgrounding / kill: see `markStalePendingsFailed`.
-    private static let textFailedThresholdSeconds: TimeInterval = 12
-
-    /// Media keeps the longer window: an upload followed by a send takes longer
-    /// than a text round trip.
+    /// Media keeps an age rule: an upload followed by a send takes longer than a text round trip.
+    /// Text sends follow the resend watchdog (`OutboundSendTracker`).
     private static let mediaFailedThresholdSeconds: TimeInterval = 30
-
-    private static func failedThreshold(for message: Message) -> TimeInterval {
-        message.isMediafile == "true" ? mediaFailedThresholdSeconds : textFailedThresholdSeconds
-    }
 
     /// How often the failed-state tick runs while the chat room is on screen.
     /// A check over a few hundred messages is cheap, and 1 s keeps a 12 s
@@ -143,6 +134,36 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             self,
             selector: #selector(handleComposingNotification(_:)),
             name: NSNotification.Name("XMPPComposingChanged"),
+            object: nil
+        )
+
+        // Async / on-demand translation results and requests.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleTranslationNotification(_:)),
+            name: NSNotification.Name("XMPPTranslationUpdate"),
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleTranslationNotification(_:)),
+            name: NSNotification.Name("XMPPTranslationRequested"),
+            object: nil
+        )
+
+        // Moderation notices (blur / hide / delete / restore / mask).
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleModerationNotification(_:)),
+            name: NSNotification.Name("XMPPModerationNotice"),
+            object: nil
+        )
+
+        // Message errors: a dedup <conflict/> confirms delivery, anything else fails the send.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMessageErrorNotification(_:)),
+            name: NSNotification.Name("XMPPMessageError"),
             object: nil
         )
 
@@ -268,6 +289,12 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         guard !stuck.isEmpty else { return }
         print("[ChatRoomVM] flushing \(stuck.count) stuck pending message(s) after reconnect")
         for message in stuck {
+            // A tracked text send goes out again with the SAME id: the server dedups it.
+            if let tracked = trackedSends[message.xmppId ?? message.id] {
+                trackedSends[message.xmppId ?? message.id]?.lastAttemptAt = now
+                tracked.resend()
+                continue
+            }
             // Same shape as `retryFailedMessage`: drop the stuck copy from
             // the local list/cache, then send a fresh message with the same
             // body. If the original later sneaks through (queued WebSocket
@@ -649,40 +676,15 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         Task { @MainActor in
             if let index = messages.firstIndex(where: { $0.id == messageId }) {
                 print("✅ ChatRoomViewModel.handleEditNotification: Found message at index \(index), updating")
-                var updatedMessage = messages[index]
-                let editedMessage = Message(
-                    id: updatedMessage.id,
-                    user: updatedMessage.user,
-                    date: updatedMessage.date,
-                    body: newText,
-                    roomJid: updatedMessage.roomJid,
-                    key: updatedMessage.key,
-                    coinsInMessage: updatedMessage.coinsInMessage,
-                    numberOfReplies: updatedMessage.numberOfReplies,
-                    isSystemMessage: updatedMessage.isSystemMessage,
-                    isMediafile: updatedMessage.isMediafile,
-                    locationPreview: updatedMessage.locationPreview,
-                    mimetype: updatedMessage.mimetype,
-                    location: updatedMessage.location,
-                    pending: updatedMessage.pending,
-                    timestamp: updatedMessage.timestamp,
-                    showInChannel: updatedMessage.showInChannel,
-                    activeMessage: updatedMessage.activeMessage,
-                    isReply: updatedMessage.isReply,
-                    isDeleted: updatedMessage.isDeleted,
-                    mainMessage: updatedMessage.mainMessage,
-                    reply: updatedMessage.reply,
-                    reaction: updatedMessage.reaction,
-                    fileName: updatedMessage.fileName,
-                    translations: updatedMessage.translations,
-                    langSource: updatedMessage.langSource,
-                    originalName: updatedMessage.originalName,
-                    size: updatedMessage.size,
-                    xmppId: updatedMessage.xmppId,
-                    xmppFrom: updatedMessage.xmppFrom,
-                    waveForm: updatedMessage.waveForm,
-                    wasEdited: true
-                )
+                // New text, and the translations that came with it (or a pending mark).
+                let translations = userInfo["translations"] as? [String: MessageTranslation]
+                let pending = translations == nil && (userInfo["translationPending"] as? Bool) == true
+                var editedMessage = messages[index]
+                editedMessage.body = newText
+                editedMessage.wasEdited = true
+                editedMessage.translations = translations
+                editedMessage.translationPending = pending ? true : nil
+                editedMessage.translationPendingSince = pending ? Int64(Date().timeIntervalSince1970 * 1000) : nil
                 messages[index] = editedMessage
                 room.messages = messages
                 
@@ -1175,17 +1177,22 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         // Generate the same ID that will be sent to server
         // This matches the logic in SendTextMessage.swift: "send-text-message-\(timestamp)"
         let messageId = "send-text-message-\(Int64(Date().timeIntervalSince1970 * 1000))"
-        
-        client.operations.sendTextMessage(
-            roomJID: room.jid,
-            firstName: firstName,
-            lastName: lastName,
-            photo: photo,
-            walletAddress: walletAddress,
-            userMessage: text,
-            customId: messageId,
-            translateSource: LanguagePreferences.shared.outgoingTranslateSource
-        )
+        let roomJID = room.jid
+        let translateSource = LanguagePreferences.shared.outgoingTranslateSource
+        let send: () -> Void = { [client] in
+            client.operations.sendTextMessage(
+                roomJID: roomJID,
+                firstName: firstName,
+                lastName: lastName,
+                photo: photo,
+                walletAddress: walletAddress,
+                userMessage: text,
+                customId: messageId,
+                translateSource: translateSource
+            )
+        }
+        trackTextSend(id: messageId, send: send)
+        send()
         
         // Add message optimistically to UI (will be confirmed when received from server)
         // Use the SAME ID that was sent to server, so server can match it via xmppId
@@ -1236,22 +1243,30 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         let walletAddress = user?.walletAddress ?? ""
         let photo = user?.profileImage ?? ""
         let mainMessage = ThreadReference.mainMessageJSON(for: parent)
-
-        client.operations.sendTextMessage(
-            roomJID: room.jid,
-            firstName: firstName,
-            lastName: lastName,
-            photo: photo,
-            walletAddress: walletAddress,
-            userMessage: text,
-            isReply: true,
-            showInChannel: alsoSendToMain,
-            mainMessage: mainMessage,
-            translateSource: LanguagePreferences.shared.outgoingTranslateSource
-        )
+        // The stanza id doubles as the optimistic id, so the echo (and a dedup conflict) matches it.
+        let replyId = "send-reply-message-\(Int64(Date().timeIntervalSince1970 * 1000))"
+        let roomJID = room.jid
+        let translateSource = LanguagePreferences.shared.outgoingTranslateSource
+        let send: () -> Void = { [client] in
+            client.operations.sendTextMessage(
+                roomJID: roomJID,
+                firstName: firstName,
+                lastName: lastName,
+                photo: photo,
+                walletAddress: walletAddress,
+                userMessage: text,
+                isReply: true,
+                showInChannel: alsoSendToMain,
+                mainMessage: mainMessage,
+                customId: replyId,
+                translateSource: translateSource
+            )
+        }
+        trackTextSend(id: replyId, send: send)
+        send()
 
         let optimisticReply = Message(
-            id: "pending-reply-\(Int64(Date().timeIntervalSince1970 * 1000))",
+            id: replyId,
             user: User(
                 id: currentUserId,
                 name: "\(firstName) \(lastName)",
@@ -1268,7 +1283,8 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             timestamp: Int64(Date().timeIntervalSince1970 * 1000),
             showInChannel: alsoSendToMain ? "true" : "false",
             isReply: true,
-            mainMessage: mainMessage
+            mainMessage: mainMessage,
+            xmppId: replyId
         )
 
         messages.append(optimisticReply)
@@ -1290,7 +1306,8 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         
         // Match TypeScript: Only add if message has body
         // if (!message?.body) return;
-        guard !message.body.isEmpty else {
+        // A moderated message keeps its place even without a body.
+        guard !message.body.isEmpty || message.moderation != nil else {
             return
         }
         
@@ -1318,7 +1335,7 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         // Call-log rows merge per callId (local entry and server copy), keeping the longer duration.
         if let meta = message.callLog, !meta.callId.isEmpty,
            let index = messages.firstIndex(where: { $0.callLog?.callId == meta.callId }) {
-            if (messages[index].callLog?.durationMs ?? 0) < meta.durationMs {
+            if meta.shouldReplace(messages[index].callLog) {
                 messages[index] = message
             }
             return
@@ -1345,6 +1362,7 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             //   { ...message, pending: false }
             // );
             let existingMessage = messages[existingIndex]
+            settleTrackedSend(existingMessage)
 
             // If we already applied an edit to this message locally, the
             // incoming `body` is almost certainly a stale pre-edit copy
@@ -1353,9 +1371,11 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             // re-sync. `wasEdited` is sticky once set.
             let preserveEditedBody = (existingMessage.wasEdited == true)
             let mergedBody = preserveEditedBody ? existingMessage.body : message.body
+            // A copy with another body (edited while offline) brings its own translations only.
+            let bodyChanged = !preserveEditedBody && existingMessage.body != message.body
 
             // Deep merge: keep existing values, but update with new message and set pending: false
-            let updatedMessage = Message(
+            var updatedMessage = Message(
                 id: message.id, // Use confirmed ID from server
                 user: message.user,
                 date: message.date,
@@ -1379,7 +1399,7 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
                 reply: message.reply ?? existingMessage.reply,
                 reaction: message.reaction ?? existingMessage.reaction,
                 fileName: message.fileName ?? existingMessage.fileName,
-                translations: message.translations ?? existingMessage.translations,
+                translations: bodyChanged ? message.translations : (message.translations ?? existingMessage.translations),
                 langSource: message.langSource ?? existingMessage.langSource,
                 originalName: message.originalName ?? existingMessage.originalName,
                 size: message.size ?? existingMessage.size,
@@ -1388,6 +1408,18 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
                 waveForm: message.waveForm ?? existingMessage.waveForm,
                 wasEdited: existingMessage.wasEdited
             )
+            updatedMessage.receivedBy = existingMessage.receivedBy ?? message.receivedBy
+            updatedMessage.attachments = message.attachments ?? existingMessage.attachments
+            updatedMessage.caption = message.caption ?? existingMessage.caption
+            updatedMessage.callLog = message.callLog ?? existingMessage.callLog
+            updatedMessage.e2eeKeys = message.e2eeKeys ?? existingMessage.e2eeKeys
+            updatedMessage.clientEncrypted = message.clientEncrypted ?? existingMessage.clientEncrypted
+            if updatedMessage.translations == nil {
+                updatedMessage.translationPending = message.translationPending
+                    ?? (bodyChanged ? nil : existingMessage.translationPending)
+                updatedMessage.translationPendingSince = message.translationPendingSince
+                    ?? (bodyChanged ? nil : existingMessage.translationPendingSince)
+            }
 
             // REPLACE existing message, don't add new one
             let oldBody = existingMessage.body
@@ -1642,8 +1674,12 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             return
         }
         
-        // Add the actual message
+        // Add the actual message (with any translation that overtook it)
         let messageCountBeforeAdd = messages.count
+        var message = message
+        if let held = PendingTranslationBuffer.shared.take(roomJID: room.jid, ids: [message.id, message.xmppId]) {
+            AsyncTranslation.apply(held, to: &message)
+        }
         messages.append(message)
         print("➕ ChatRoomViewModel.handleIncomingMessage: Added new message. Count: \(messageCountBeforeAdd) -> \(messages.count)")
         
@@ -1805,9 +1841,19 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         // Generate unique message ID
         let messageId = "send-media-message-\(stamp)"
         // Web keeps the caption text as typed; it only drops a caption that is blank.
-        let captionText: String? = caption?.contains(where: { !$0.isWhitespace }) == true ? caption : nil
+        let typedCaption: String? = caption?.contains(where: { !$0.isWhitespace }) == true ? caption : nil
+        // captionMode `separate` (default): the caption follows as a text message once the media
+        // send settles, whatever the outcome. `inline`: it rides on the media message.
+        let separateCaption = (config ?? ConfigStore.shared.config).attachments?.sendsCaptionSeparately ?? true
+        let captionText: String? = separateCaption ? nil : typedCaption
+        let sendCaptionAfter: () -> Void = { [weak self] in
+            guard separateCaption, let text = typedCaption else { return }
+            self?.sendMessage(text)
+        }
 
         Task {
+            // The caption goes once the media send settled, whatever the outcome.
+            defer { sendCaptionAfter() }
             do {
                 guard let token = UserStore.shared.token else {
                     print("❌ ChatRoomViewModel.sendMediaFiles: No authentication token")
@@ -1936,6 +1982,9 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
                 mediaData.attachments = multiAttachments
                 mediaData.caption = captionText
                 mediaData.e2eeKeys = sealedKeys.isEmpty ? nil : sealedKeys
+                let sensitivity = AuthAPI.sensitivity(of: results)
+                mediaData.isSensitive = sensitivity.isSensitive
+                mediaData.sensitiveCategory = sensitivity.category
 
                 // Add optimistic media message immediately (web parity).
                 // This guarantees the user sees the image even if server echo is delayed.
@@ -1967,12 +2016,17 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
                     attachments: multiAttachments,
                     caption: captionText
                 )
+                var optimistic = optimisticMediaMessage
+                if sensitivity.isSensitive {
+                    optimistic.isSensitive = true
+                    optimistic.sensitiveCategory = sensitivity.category
+                }
 
                 if !messages.contains(where: { msg in
                     msg.id == optimisticMediaMessage.id ||
                     msg.xmppId == optimisticMediaMessage.xmppId
                 }) {
-                    messages.append(optimisticMediaMessage)
+                    messages.append(optimistic)
                     room.messages = messages
                     MessageCache.shared.saveMessages(messages, forRoomJID: room.jid)
                 }
@@ -1995,6 +2049,21 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             } catch {
                 print("❌ ChatRoomViewModel.sendMediaFiles: Error - \(error.localizedDescription)")
                 print("   Error details: \(error)")
+                if AuthAPI.isUploadBlockedSensitive(error) {
+                    // Refused for explicit content: nothing was sent, nothing is retried.
+                    discardFailedMessage(messageId)
+                    ToastManager.shared.show(
+                        "\(UIStrings.t("ts.upload.blockedTitle")): \(UIStrings.t("ts.upload.blocked"))",
+                        type: .error,
+                        duration: 6
+                    )
+                    ConfigStore.shared.config.eventHandlers?.onMessageFailed?(MessageFailedEvent(
+                        message: "upload_blocked_sensitive",
+                        roomJID: room.jid,
+                        error: error,
+                        messageType: .media
+                    ))
+                }
             }
         }
     }
@@ -2234,39 +2303,14 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             print("✅ ChatRoomViewModel: Found message at index \(index), updating optimistically")
             var updatedMessage = messages[index]
             // Create updated message with new body
-            let newMessage = Message(
-                id: updatedMessage.id,
-                user: updatedMessage.user,
-                date: updatedMessage.date,
-                body: newText,
-                roomJid: updatedMessage.roomJid,
-                key: updatedMessage.key,
-                coinsInMessage: updatedMessage.coinsInMessage,
-                numberOfReplies: updatedMessage.numberOfReplies,
-                isSystemMessage: updatedMessage.isSystemMessage,
-                isMediafile: updatedMessage.isMediafile,
-                locationPreview: updatedMessage.locationPreview,
-                mimetype: updatedMessage.mimetype,
-                location: updatedMessage.location,
-                pending: updatedMessage.pending,
-                timestamp: updatedMessage.timestamp,
-                showInChannel: updatedMessage.showInChannel,
-                activeMessage: updatedMessage.activeMessage,
-                isReply: updatedMessage.isReply,
-                isDeleted: updatedMessage.isDeleted,
-                mainMessage: updatedMessage.mainMessage,
-                reply: updatedMessage.reply,
-                reaction: updatedMessage.reaction,
-                fileName: updatedMessage.fileName,
-                translations: updatedMessage.translations,
-                langSource: updatedMessage.langSource,
-                originalName: updatedMessage.originalName,
-                size: updatedMessage.size,
-                xmppId: updatedMessage.xmppId,
-                xmppFrom: updatedMessage.xmppFrom,
-                waveForm: updatedMessage.waveForm,
-                wasEdited: true
-            )
+            // The optimistic edit carries no translations and no pending mark: the old ones
+            // belong to the old text, the echo brings the new ones.
+            var newMessage = updatedMessage
+            newMessage.body = newText
+            newMessage.wasEdited = true
+            newMessage.translations = nil
+            newMessage.translationPending = nil
+            newMessage.translationPendingSince = nil
             messages[index] = newMessage
             room.messages = messages
 
@@ -2280,6 +2324,8 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             // Update RoomStore
             var updates = PartialMessageUpdate()
             updates.body = newText
+            updates.wasEdited = true
+            updates.translations = .some(nil)
             RoomStore.shared.updateMessage(
                 roomJID: room.jid,
                 messageId: messageId,
@@ -2336,10 +2382,173 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
         }
     }
 
-    /// Walk `messages`, flag any pending entry whose `pendingSince` is older
-    /// than the failure threshold. Re-entrant — only mutates messages that
-    /// transition this tick, so the publisher doesn't churn when nothing
-    /// changes.
+    // MARK: - Moderation
+
+    @objc private func handleModerationNotification(_ notification: Notification) {
+        guard let notice = notification.userInfo?["notice"] as? ModerationNotice else { return }
+        Task { @MainActor [weak self] in
+            self?.applyModerationNotice(notice)
+        }
+    }
+
+    private func applyModerationNotice(_ notice: ModerationNotice) {
+        let bare = room.jid.components(separatedBy: "/").first ?? room.jid
+        guard notice.roomJID.caseInsensitiveCompare(bare) == .orderedSame else { return }
+        var restoreTargets: [String] = []
+        for index in messages.indices where Moderation.targets(notice, messages[index]) {
+            Moderation.apply(notice, to: &messages[index])
+            let m = messages[index]
+            if notice.action == .restore,
+               m.moderation?.action == .hidden || m.moderation?.action == .deleted || m.senderMasked == true {
+                restoreTargets.append(m.id)
+            }
+        }
+        room.messages = messages
+        MessageCache.shared.saveMessages(messages, forRoomJID: room.jid)
+        if !restoreTargets.isEmpty {
+            Task { await refreshFromArchive(ids: restoreTargets) }
+        }
+    }
+
+    /// Re-reads restored messages from the archive (50 per page, at most 4 pages) and replaces
+    /// only the stored copies with the same id. Nothing new is inserted.
+    private func refreshFromArchive(ids: [String]) async {
+        let numeric = ids.compactMap { Int64($0) }
+        guard let low = numeric.min(), let high = numeric.max() else { return }
+        var after = low - 1
+        for _ in 0..<4 {
+            let page = await client.operations.fetchHistoryPage(chatJID: room.jid, max: 50, after: after)
+            guard let fin = page.fin else { return }
+            for fresh in page.messages {
+                guard let index = messages.firstIndex(where: { $0.id == fresh.id }) else { continue }
+                let old = messages[index]
+                var merged = fresh
+                merged.reaction = old.reaction
+                merged.receivedBy = old.receivedBy
+                merged.activeMessage = old.activeMessage
+                merged.reply = old.reply
+                merged.numberOfReplies = old.numberOfReplies
+                merged.xmppId = fresh.xmppId ?? old.xmppId
+                messages[index] = merged
+            }
+            room.messages = messages
+            MessageCache.shared.saveMessages(messages, forRoomJID: room.jid)
+            guard let last = fin.last, !fin.complete, last < high, last > after else { return }
+            after = last
+        }
+    }
+
+    // MARK: - Translation updates
+
+    @objc private func handleTranslationNotification(_ notification: Notification) {
+        let info = notification.userInfo ?? [:]
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let bare = self.room.jid.components(separatedBy: "/").first ?? self.room.jid
+            var changed = false
+            if let update = info["update"] as? AsyncTranslation.Update {
+                guard update.roomJID.caseInsensitiveCompare(bare) == .orderedSame else { return }
+                for index in self.messages.indices {
+                    let m = self.messages[index]
+                    guard update.ids.contains(m.id) || (m.xmppId.map(update.ids.contains) ?? false) else { continue }
+                    AsyncTranslation.apply(update.translations, to: &self.messages[index])
+                    changed = true
+                }
+            } else if let roomJID = info["roomJID"] as? String, let id = info["id"] as? String,
+                      roomJID.caseInsensitiveCompare(bare) == .orderedSame,
+                      let index = self.messages.firstIndex(where: { $0.id == id }) {
+                self.messages[index].translationPending = true
+                self.messages[index].translationPendingSince = info["since"] as? Int64
+                changed = true
+            }
+            if changed {
+                self.room.messages = self.messages
+                MessageCache.shared.saveMessages(self.messages, forRoomJID: self.room.jid)
+            }
+        }
+    }
+
+    // MARK: - Send watchdog (RN D2) and message errors (web D1)
+
+    private struct TrackedSend {
+        var lastAttemptAt: Date
+        var extended = false
+        let resend: () -> Void
+    }
+    private var trackedSends: [String: TrackedSend] = [:]
+
+    private func trackTextSend(id: String, send: @escaping () -> Void) {
+        trackedSends[id] = TrackedSend(lastAttemptAt: Date(), resend: send)
+        OutboundSendTracker.shared.markAwaitingEcho(id)
+    }
+
+    /// Echo or dedup conflict: the server has it.
+    private func settleTrackedSend(_ message: Message) {
+        for key in [message.id, message.xmppId].compactMap({ $0 }) {
+            trackedSends[key] = nil
+            OutboundSendTracker.shared.clear(key)
+        }
+    }
+
+    private func failSend(at index: Int, reason: String) {
+        let message = messages[index]
+        settleTrackedSend(message)
+        messages[index].pending = false
+        messages[index].failed = true
+        print("[ChatRoomVM] send failed id=\(message.id): \(reason)")
+    }
+
+    @objc private func handleMessageErrorNotification(_ notification: Notification) {
+        guard let info = notification.userInfo?["info"] as? MessageErrorInfo else { return }
+        Task { @MainActor [weak self] in
+            self?.applyMessageError(info)
+        }
+    }
+
+    private func applyMessageError(_ info: MessageErrorInfo) {
+        let bareRoom = room.jid.components(separatedBy: "/").first ?? room.jid
+        // A suspended-peer bounce may come from the peer's own JID: match the id in any room.
+        let sameRoom = info.roomJID.isEmpty || info.roomJID.caseInsensitiveCompare(bareRoom) == .orderedSame
+        guard sameRoom || info.peerSuspended else { return }
+        if info.peerSuspended, !sameRoom,
+           !messages.contains(where: { $0.id == info.id || $0.xmppId == info.id }) { return }
+        if info.peerSuspended {
+            // The recipient is suspended: in a 1:1 room the peer is the other member.
+            let selfLocal = (UserStore.shared.currentUser?.xmppUsername ?? currentUserId).components(separatedBy: "@").first
+            let peer = sameRoom
+                ? (room.members ?? []).first {
+                    ($0.xmppUsername ?? "").components(separatedBy: "@").first != selfLocal
+                }?.xmppUsername
+                : info.roomJID.components(separatedBy: "@").first
+            if let peer { TrustSafetyStore.shared.markSuspended(peer) }
+            let call = CallStore.shared.state
+            if call.direction == .outgoing, let callPeer = call.peerXmppUsername,
+               let peer, callPeer.components(separatedBy: "@").first == peer.components(separatedBy: "@").first {
+                CallStore.shared.setCallError(UIStrings.t("peer.suspended.notice"))
+            }
+        }
+        guard let index = messages.firstIndex(where: { $0.id == info.id || $0.xmppId == info.id }) else { return }
+        if info.peerSuspended {
+            settleTrackedSend(messages[index])
+            messages[index].pending = false
+            messages[index].failed = true
+            messages[index].failedReason = "peer-suspended"
+        } else if info.isDuplicateConflict {
+            // Server dedup dropped a resent copy: the first one is stored, so it is delivered.
+            settleTrackedSend(messages[index])
+            messages[index].pending = false
+            messages[index].failed = false
+        } else {
+            guard messages[index].failed != true else { return }
+            failSend(at: index, reason: info.rejectionReason)
+        }
+        room.messages = messages
+        MessageCache.shared.saveMessages(messages, forRoomJID: room.jid)
+    }
+
+    /// One tick of the send watchdog. Text: resend the same stanza (same id) every 10 s while
+    /// online, fail after 60 s or on a second offline window. Media keeps its 30 s age rule.
+    /// A pending text with no resend action (a previous launch) only fails at 60 s.
     private func markStalePendingsFailed() {
         let now = Date()
         var didChange = false
@@ -2349,10 +2558,44 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             // Fall back to message `date` if `pendingSince` is missing
             // (older cached messages without the new field).
             let since = m.pendingSince ?? m.date
-            if now.timeIntervalSince(since) > Self.failedThreshold(for: m) {
-                messages[index].pending = false
-                messages[index].failed = true
+            if m.isMediafile == "true" {
+                if now.timeIntervalSince(since) > Self.mediaFailedThresholdSeconds {
+                    failSend(at: index, reason: "media send timed out")
+                    didChange = true
+                }
+                continue
+            }
+            let key = m.xmppId ?? m.id
+            guard var tracked = trackedSends[key] else {
+                if now.timeIntervalSince(since) >= OutboundSendTracker.awaitingEchoMaxAge {
+                    failSend(at: index, reason: "no echo")
+                    didChange = true
+                }
+                continue
+            }
+            switch OutboundSendTracker.decide(
+                sentAt: since,
+                lastAttemptAt: tracked.lastAttemptAt,
+                extended: tracked.extended,
+                online: client.isFullyConnected(),
+                now: now
+            ) {
+            case .wait:
+                continue
+            case .extend:
+                tracked.extended = true
+                tracked.lastAttemptAt = now
+                trackedSends[key] = tracked
+            case .resend:
+                tracked.lastAttemptAt = now
+                trackedSends[key] = tracked
+                tracked.resend()
+            case .fail(let reason):
+                failSend(at: index, reason: reason)
                 didChange = true
+                if now.timeIntervalSince(since) >= OutboundSendTracker.awaitingEchoMaxAge {
+                    Task { [client] in await client.forceReconnect() }
+                }
             }
         }
         if didChange {
@@ -2435,7 +2678,21 @@ public class ChatRoomViewModel: ObservableObject, XMPPClientDelegate {
             newReactions.append(emoji)
         }
 
-        let reactionData = ReactionData(firstName: firstName, lastName: lastName)
+        var reactionData = ReactionData(firstName: firstName, lastName: lastName)
+        reactionData.photoURL = user.profileImage
+        // Push the reaction to the target's author when an emoji is added to someone else's message.
+        let author = currentMessage?.user.xmppUsername ?? ""
+        let authorLocal = author.components(separatedBy: "@").first?.lowercased() ?? ""
+        let selfLocal = reactorKey.components(separatedBy: "@").first?.lowercased() ?? ""
+        if newReactions.contains(emoji), !authorLocal.isEmpty, authorLocal != selfLocal, let target = currentMessage {
+            reactionData.push = true
+            reactionData.messageAuthor = author
+            reactionData.messageText = target.body
+            reactionData.isMediafile = target.isMediafile
+            reactionData.mimetype = target.mimetype
+            reactionData.fileName = target.originalName ?? target.fileName
+            reactionData.encrypted = room.e2ee == true
+        }
         client.operations.sendMessageReaction(
             messageId: messageId,
             roomJid: room.jid,

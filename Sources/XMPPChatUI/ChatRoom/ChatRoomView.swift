@@ -85,7 +85,36 @@ public struct ChatRoomView: View {
     @State private var showReportModal: Bool = false
     @State private var messageToReport: Message? = nil
     @State private var mediaPreview: MediaPreviewTarget? = nil
+    /// Profile opened from a message avatar (built from the fresh users-set record).
+    @State private var profileUser: User? = nil
+    /// A block waiting for its confirmation.
+    @State private var pendingBlock: User? = nil
+    @ObservedObject private var trustSafety: TrustSafetyStore = .shared
     @ObservedObject private var connectionManager: ConnectionManager
+
+    /// The other member of a 1:1 room.
+    private var roomPeer: RoomMember? {
+        viewModel.room.peerMember(selfXmppUsername: viewModel.currentUserXmppUsername)
+    }
+
+    private func confirmBlock(_ user: User) {
+        pendingBlock = user
+    }
+
+    /// Opens a shared chat link: this room jumps to the message; another room is joined if
+    /// needed and opened by the room list (same path as a push tap).
+    private func openChatLink(_ target: ChatLinkTarget) {
+        let current = viewModel.room.jid.components(separatedBy: "/").first ?? viewModel.room.jid
+        if let id = target.messageId {
+            RoomStore.shared.pendingJump = PendingJump(roomJID: target.roomJID, ids: [id])
+        }
+        guard target.roomJID.caseInsensitiveCompare(current) != .orderedSame else { return }
+        Task { @MainActor in
+            guard await ChatLinks.ensureRoom(target.roomJID) else { return }
+            PendingNotificationJidStore.store(jid: target.roomJID)
+            presentationMode.wrappedValue.dismiss()
+        }
+    }
     
     private var chatBackgroundColor: Color {
         let effectiveConfig = viewModel.config ?? ConfigStore.shared.config
@@ -206,7 +235,8 @@ public struct ChatRoomView: View {
                             let filteredMessages = viewModel.displayedMessages.filter { msg in
                                 // Match TypeScript: if (!message?.body) return;
                                 // Deleted messages stay as a tombstone placeholder (web DeletedMessage).
-                                guard !msg.body.isEmpty || msg.isDeleted == true else {
+                                // A moderated message keeps its row even without a body.
+                                guard !msg.body.isEmpty || msg.isDeleted == true || msg.moderation != nil else {
                                     return false
                                 }
                                 
@@ -254,6 +284,8 @@ public struct ChatRoomView: View {
                                 return true
                             }
                             
+                            // One scheduled-call card per slug: only its newest announcement shows.
+                            let scheduledCardIds = ScheduledCallRules.latestCardIds(filteredMessages)
                             ForEach(Array(filteredMessages.enumerated()), id: \.element.id) { index, message in
                                 let previousMessage = index > 0 ? filteredMessages[index - 1] : nil
                                 let nextMessage = index < filteredMessages.count - 1 ? filteredMessages[index + 1] : nil
@@ -343,7 +375,12 @@ public struct ChatRoomView: View {
                                     reactionPickerEnabled: ReactionSettings.pickerEnabled(chatConfigSnapshot),
                                     quickReactions: ReactionSettings.quickShortcodes(chatConfigSnapshot),
                                     repliesEnabled: ReactionSettings.repliesEnabled(chatConfigSnapshot),
-                                    accentColor: Color(hex: chatConfigSnapshot.colors?.primary ?? "#0052CD")
+                                    accentColor: Color(hex: chatConfigSnapshot.colors?.primary ?? "#0052CD"),
+                                    scheduledCallRoom: viewModel.room,
+                                    showsScheduledCallCard: scheduledCardIds.contains(message.id),
+                                    onAvatarTap: chatConfigSnapshot.disableProfilesInteractions == true ? nil : { sender in
+                                        profileUser = User.freshProfile(sender: sender, usersSet: RoomStore.shared.usersSet)
+                                    }
                             )
                             .id(message.id)
                             .background(viewModel.highlightedMessageId == message.id ? Color.yellow.opacity(0.25) : Color.clear)
@@ -525,23 +562,79 @@ public struct ChatRoomView: View {
                         }
                     }
                     .sheet(isPresented: $showRoomInfo) {
-                        RoomInfoModal(
-                            room: viewModel.room,
-                            members: viewModel.room.members ?? [],
+                        let room = viewModel.room
+                        // Moderators get no Leave or Report; app rooms are left only when removable.
+                        let canLeave = !room.isModerator
+                            && Room.canLeave(jid: room.jid, defaultRooms: chatConfigSnapshot.defaultRooms)
+                        var info = RoomInfoModal(
+                            room: room,
+                            members: room.members ?? [],
                             onClose: { showRoomInfo = false },
                             onEdit: nil,
-                            onLeave: {
+                            onLeave: canLeave ? {
                                 showRoomInfo = false
                                 Task {
                                     await viewModel.leaveCurrentRoom()
                                     presentationMode.wrappedValue.dismiss()
                                 }
-                            },
-                            onDelete: nil,
+                            } : nil,
+                            onDelete: viewModel.canManageRoom ? {
+                                showRoomInfo = false
+                                Task {
+                                    if await viewModel.deleteChat() { presentationMode.wrappedValue.dismiss() }
+                                }
+                            } : nil,
                             onAddMember: viewModel.canManageMembers ? { name in try await viewModel.addMember(username: name) } : nil,
                             onRemoveMember: viewModel.canManageMembers ? { member in try await viewModel.removeMember(member) } : nil,
-                            onReportRoom: { reason, details in try await viewModel.reportRoom(category: reason, text: details) }
+                            onReportRoom: room.isModerator ? nil : { reason, details in try await viewModel.reportRoom(category: reason, text: details) }
                         )
+                        if chatConfigSnapshot.isUserBlockEnabled, let peer = roomPeer, let xmpp = peer.xmppUsername {
+                            info.onBlockPeer = {
+                                showRoomInfo = false
+                                confirmBlock(User(id: peer.id, firstName: peer.firstName, lastName: peer.lastName, xmppUsername: xmpp))
+                            }
+                        }
+                        if viewModel.canManageRoom {
+                            info.onSaveInfo = { title, description in await viewModel.saveRoomInfo(title: title, description: description) }
+                            info.editsDescription = chatConfigSnapshot.disableChatInfo?.disableDescription != true
+                            info.onSetPicture = { png in await viewModel.setRoomPicture(png) }
+                        }
+                        return info
+                    }
+                    .sheet(item: $profileUser) { user in
+                        let isSelf = TrustSafetyStore.blockedKey(user.xmppUsername) == TrustSafetyStore.blockedKey(viewModel.currentUserXmppUsername)
+                        UserProfileModal(
+                            user: user,
+                            onClose: { profileUser = nil },
+                            onBlock: chatConfigSnapshot.isUserBlockEnabled && !isSelf && user.xmppUsername != nil ? {
+                                profileUser = nil
+                                confirmBlock(user)
+                            } : nil
+                        )
+                    }
+                    .alert(
+                        UIStrings.t("modal.block.title"),
+                        isPresented: Binding(get: { pendingBlock != nil }, set: { if !$0 { pendingBlock = nil } }),
+                        presenting: pendingBlock
+                    ) { user in
+                        Button(UIStrings.t("action.block"), role: .destructive) {
+                            pendingBlock = nil
+                            Task {
+                                let name = "\(user.firstName ?? "") \(user.lastName ?? "")".trimmingCharacters(in: .whitespaces)
+                                let ok = await ChatRoomActions.block(
+                                    peer: user.xmppUsername ?? user.id,
+                                    displayName: name,
+                                    reportRoomJid: viewModel.room.jid
+                                )
+                                // The 1:1 room with them is gone: leave it.
+                                if ok, RoomStore.shared.rooms[viewModel.room.jid] == nil {
+                                    presentationMode.wrappedValue.dismiss()
+                                }
+                            }
+                        }
+                        Button(UIStrings.t("action.cancel"), role: .cancel) { pendingBlock = nil }
+                    } message: { _ in
+                        Text(UIStrings.t("modal.block.message"))
                     }
                     .fullScreenCover(item: $mediaPreview) { target in
                         MediaPreviewHost(target: target, onClose: { mediaPreview = nil })
@@ -833,6 +926,13 @@ public struct ChatRoomView: View {
                 customComponent: viewModel.config?.customComponents?.customInputComponent
             )
             .focused($isInputFocused)
+            .disabled(trustSafety.isSuspended(roomPeer?.xmppUsername))
+            .overlay {
+                // 1:1 with a suspended account: no messages, no calls.
+                if trustSafety.isSuspended(roomPeer?.xmppUsername) {
+                    SuspendedPeerNotice().background(chatBackgroundColor)
+                }
+            }
             .onChange(of: messageText) { _ in
                 // Start typing when user types (debounced in startTyping)
                 if !messageText.isEmpty {
@@ -855,7 +955,23 @@ public struct ChatRoomView: View {
         #if os(iOS)
         .modifier(HideNavigationBarModifier())
         #endif
+        .modifier(AgeGateHost(messages: viewModel.messages, currentUserId: viewModel.currentUserId))
+        .environment(\.openURL, OpenURLAction { url in
+            // A shared chat link (?chatId=...&messageId=...) opens in the app, not the browser.
+            guard let target = ChatLinks.parse(url, conference: chatConfigSnapshot.xmppSettings?.conference) else {
+                return .systemAction
+            }
+            openChatLink(target)
+            return .handled
+        })
         .onAppear {
+            // Suspended-status lookups for the peer, the members and the senders on screen.
+            trustSafety.watch(
+                (viewModel.room.members ?? []).map(\.xmppUsername)
+                    + viewModel.messages.filter { $0.senderMasked != true && $0.isSystemMessage != "true" }
+                        .map(\.user.xmppUsername)
+            )
+            trustSafety.hydrateBlockedUsersIfNeeded()
             viewModel.onViewAppeared()
             // Reset scroll button state when room appears (matches React Native useEffect)
             showScrollButton = false

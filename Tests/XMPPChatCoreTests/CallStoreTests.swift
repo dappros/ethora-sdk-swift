@@ -93,16 +93,16 @@ final class CallStoreTests: XCTestCase {
     }
 
     func testUnansweredOutgoingCallTimesOut() async throws {
-        let store = CallStore(outgoingCallTimeout: 0.05)
+        let store = CallStore(outgoingCallTimeout: 0.05, resultDeliveryDelay: 0.05)
         store.startOutgoingCall(roomJid: "room1@conference.test", roomName: nil, roomBareName: nil, kind: .audio, peerXmppUsername: nil)
 
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertEqual(store.state.phase, .error)
-        XCTAssertEqual(store.state.error, "No answer - call timed out")
+        XCTAssertEqual(store.state.error, CallSignaling.noAnswerMessage)
     }
 
     func testTimeoutDoesNotFireOnceTheCallIsConnecting() async throws {
-        let store = CallStore(outgoingCallTimeout: 0.05)
+        let store = CallStore(outgoingCallTimeout: 0.05, resultDeliveryDelay: 0.05)
         store.startOutgoingCall(roomJid: "room1@conference.test", roomName: nil, roomBareName: nil, kind: .video, peerXmppUsername: nil)
         store.setOutgoingCallToken(roomJid: "room1@conference.test", token: "tok", callId: nil)
 
